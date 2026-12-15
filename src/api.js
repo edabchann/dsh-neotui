@@ -1,7 +1,7 @@
 // api.js — DeepSeek Harness wire client: unary RPC over HTTP POST, live frames
 // over a WebSocket, responses over /api/respond (legacy) or $events/result (0.1.5).
 //
-// Two host generations are supported behind one legacy call surface so every
+// Three host generations are supported behind one legacy call surface so every
 // existing caller (and the unit tests that stub `app.api.call`) stays unchanged:
 //
 //   legacy (the pre-0.1.2 dotted surface this client was written against)
@@ -16,6 +16,8 @@
 //                translated back into the legacy frame vocabulary below
 //     respond  → POST /api/$events/result {args:{clientId, eventId, outcome}}
 //
+//   DSH 0.3 uses the same RPC envelopes but an operator Peer owns exactly one
+//   mux, and binary results arrive in multipart/form-data responses.
 // The callers keep speaking the legacy surface: the dotted method name plus the
 // flat request body. Everything below translates that into a modern call.
 //
@@ -30,21 +32,26 @@
 //   streams  → WS {type:"open",streamId,endpoint,payload:{args}} /
 //              {type:"item"|"end"|"error", streamId, ...}
 
-export class ApiError extends Error {
-  constructor(error) {
-    super(`${error?.code ?? "error"}: ${error?.message ?? JSON.stringify(error)}`);
-    this.name = "ApiError";
-    this.code = error?.code;
-    this.details = error?.details;
-    this.status = error?.status;
-  }
-}
+import { ApiError, discardBody, withDeadline } from "./transport/http.js";
+import { WorkspaceFeed } from "./transport/workspaces.js";
+export { ApiError };
 
 const DEFAULT_BASE = "http://127.0.0.1:3080";
+
+const transient = error => ["transport", "timeout", "cancelled"].includes(error.code)
+  || error.status >= 500 || [408, 425, 429].includes(error.status);
+
+function channel() {
+  return {
+    ws: null, connected: false, unsupported: false, opening: false, everOpened: false,
+    retryDelay: 500, attempt: 0, timer: null, handshake: null, retryAt: null, reason: null,
+  };
+}
 
 /** Protocol identifiers cached on `api.protocol`. */
 export const PROTOCOL_LEGACY = "legacy";
 export const PROTOCOL_015 = "0.1.5";
+export const PROTOCOL_030 = "0.3";
 
 /** Values the 0.1.5 host reports for `type:"error"` frames or bad envelopes. */
 const ARGUMENT_INVALID = "gateway/arguments-invalid";
@@ -116,7 +123,7 @@ export const METHODS_015 = {
   },
   "session.history": {
     wire: "session/page",
-    invoke: (api, p) => api.sessionHistory(p),
+    invoke: (api, p, options) => api.sessionHistory(p, options),
   },
   "session.create": { wire: "session/create", args: asRequest },
   "session.prompt": {
@@ -134,7 +141,7 @@ export const METHODS_015 = {
     wire: "session/modelCatalog",
     // Legacy `{current, routable, groups, failures}` <- 0.1.5 ModelCatalog.
     invoke: async (api, p) => {
-      const catalog = await api.callModern("session/modelCatalog", {});
+      const catalog = await api.readCatalog();
       const cached = api.modelSelectionFor(p?.sessionId);
       return {
         current: cached ?? catalog?.default ?? null,
@@ -214,9 +221,11 @@ export const METHODS_015 = {
   // the TUI reads (provider/model for the status bar).
   "host.describe": {
     invoke: async (api) => {
-      const catalog = await api.callModern("session/modelCatalog", {});
+      const catalog = await api.readCatalog();
       return {
-        version: "0.1.5",
+        // A wire dialect (notably "0.1.5" on 0.2 Hosts) is not a release.
+        protocol: api.protocol,
+        version: catalog?.dshVersion ?? catalog?.runtimeVersion,
         cwd: "",
         provider: catalog?.default?.provider,
         model: catalog?.default?.model,
@@ -316,6 +325,32 @@ export const METHODS_015 = {
   "goal.resume": { wire: "goals/resume", args: asAgent, result: (v) => ({ ref: v?.ref ?? { id: v?.id, revision: v?.revision } }) },
   "goal.complete": { wire: "goals/complete", args: asAgent, result: (v) => ({ ref: v?.ref ?? { id: v?.id, revision: v?.revision } }) },
   "goal.clear": { wire: "goals/clear", args: asAgent, result: () => ({ cleared: true }) },
+};
+
+// Only endpoints whose wire contract differs from 0.1.5 are overridden here.
+const METHODS_030 = {
+  ...METHODS_015,
+  "workspace.list": { invoke: api => api.listWorkspaces() },
+  "llm.models": { ...METHODS_015["llm.models"], wire: "models/catalog" },
+  "host.openPath": { ...METHODS_015["host.openPath"], wire: "desktopFiles/open" },
+  "subagent.list": {
+    invoke: async (api, { parentSessionId }) => {
+      const block = await api.callModern("session/projections", { request: { sessionId: parentSessionId } });
+      const entries = (block?.values?.subagentCatalog ?? []).map(child => ({
+        ...child, activity: api.runningSessions.has(child.id) ? "running" : "inactive",
+      }));
+      return { entries, parentAvailable: block?.kind === "sequenced" };
+    },
+  },
+  "subagent.prompt": {
+    wire: "subagents/prompt",
+    args: ({ childSessionId, content, clientTimeZone, requestId, delivery }) => ({
+      request: dense({ childSessionId, content, clientTimeZone, requestId: requestId ?? mintId("sub"), delivery: delivery ?? "queue" }),
+    }),
+  },
+  "subagent.interrupt": {
+    wire: "subagents/interruptByUser", args: p => ({ childSessionId: p.childSessionId }),
+  },
 };
 
 // ---- 0.1.5 forwarded events ($events) --------------------------------------
@@ -475,6 +510,11 @@ export function translateControlItem(value) {
     case "queue":
       return [{ type: "session/queue", sessionId: value.sessionId, items: value.items ?? [] }];
     case "projection":
+      if (Array.isArray(value.changes)) {
+        return value.changes.flatMap(({ key, val }) => translateControlItem({
+          type: "projection", sessionId: value.sessionId, seq: value.seq, key, value: val,
+        }));
+      }
       return [
         { type: "session/projection", sessionId: value.sessionId, key: value.key, value: value.value, seq: value.seq },
         // A title projection is what the sidebar renders: the legacy vocabulary
@@ -548,12 +588,12 @@ export class Api {
     onStateChange = () => {},
     onDegrade = () => {},
     protocol = undefined,
+    timeoutMs = 30_000,
+    connectTimeoutMs = 10_000,
     webSocket: WebSocketImpl = globalThis.WebSocket,
     fetchImpl = globalThis.fetch?.bind(globalThis),
   } = {}) {
-    const { url, token: urlToken } = splitToken(base);
-    this.base = url.replace(/\/$/, "");
-    this.token = token ?? urlToken ?? process.env.DSH_TUI_TOKEN ?? null;
+    this.setBase(base, token);
     this.log = log;
     this.onFrame = onFrame;
     this.onHostFrame = onHostFrame;
@@ -561,19 +601,21 @@ export class Api {
     this.onDegrade = onDegrade;
     this.WebSocketImpl = WebSocketImpl;
     this.fetchImpl = fetchImpl;
+    this.timeoutMs = timeoutMs;
+    this.connectTimeoutMs = connectTimeoutMs;
+    this.latencyMs = null;
     this.ws = null;
     this.hostWs = null;
     this.muxWs = null;
     this.closed = false;
     this.connected = false;
-    /** "legacy" | "0.1.5" | null (undetected). */
-    this.protocol = protocol ?? process.env.DSH_TUI_PROTOCOL ?? null;
+    /** "legacy" | "0.1.5" | "0.3" | null (undetected). */
+    this.protocol = this.#configuredProtocol = protocol ?? process.env.DSH_TUI_PROTOCOL ?? null;
+    this.runningSessions = new Set();
+    this.operatorMux = null;
     this.cookie = null;
     this.authFailed = false;
-    this.connectionState = {
-      mux: { ws: null, connected: false, retryDelay: 500, timer: null, unsupported: false },
-      host: { ws: null, connected: false, retryDelay: 500, timer: null, unsupported: false },
-    };
+    this.connectionState = { mux: channel(), host: channel() };
     // 0.1.5 remote-mux state: the `$events` generation identity plus the
     // blocking decisions this client currently holds (eventId -> descriptor).
     this.remoteState = { clientId: null, events: null, control: null, pending: new Map(), answered: new Set() };
@@ -597,9 +639,31 @@ export class Api {
   #degraded;
   #detectPromise;
   #authPromise;
+  #configuredProtocol;
+  #workspaceFeed;
+  #authError = null;
+  #authEpoch = 0;
+  #life = new AbortController();
 
-  /** True when the host speaks the 0.1.5 namespace/args contract. */
-  get modern() { return this.protocol === PROTOCOL_015; }
+  get modern() { return this.protocol === PROTOCOL_015 || this.current; }
+  get current() { return this.protocol === PROTOCOL_030; }
+  get catalogEndpoint() { return this.current ? "models/catalog" : "session/modelCatalog"; }
+  get methods() { return this.current ? METHODS_030 : METHODS_015; }
+
+  #initialCatalog;
+  readCatalog() {
+    const initial = this.#initialCatalog;
+    this.#initialCatalog = undefined;
+    return initial ?? this.callModern(this.catalogEndpoint, {});
+  }
+
+  /** Resolve a lazily supplied launch URL before any transport is opened. */
+  setBase(base, token) {
+    if (this.cookie || this.#authPromise || this.muxWs) throw new Error("Host already connected");
+    const { url, token: urlToken } = splitToken(base);
+    this.base = url.replace(/\/$/, "");
+    this.token = token ?? urlToken ?? process.env.DSH_TUI_TOKEN ?? null;
+  }
 
   /** One-time user-visible degradation notice (toast / status hook). */
   degrade(kind, message) {
@@ -616,70 +680,147 @@ export class Api {
 
   // ---- authentication ----------------------------------------------------
   /**
-   * Exchange the process launch token for the browser-session cookie the host
-   * requires on /api. Verified live: GET /?token=<t> answers 303 + Set-Cookie.
+   * Exchange the launch token for an operator cookie, or for a browser cookie
+   * on older Hosts without /connect.
    */
   async ensureAuth() {
     if (this.cookie !== null || this.authFailed || !this.token) return this.cookie;
-    // Parallel startup calls share one exchange.
-    if (this.#authPromise === null) this.#authPromise = this.#exchangeToken();
+    // Only concurrent callers share the work. A transient failure must not
+    // poison future requests or reconnect attempts.
+    if (this.#authPromise === null) {
+      const epoch = this.#authEpoch;
+      this.#authPromise = this.#exchangeToken(epoch).finally(() => {
+        if (epoch === this.#authEpoch) this.#authPromise = null;
+      });
+    }
     return this.#authPromise;
   }
 
-  async #exchangeToken() {
-    try {
-      const res = await this.fetchImpl(`${this.base}/?token=${encodeURIComponent(this.token)}`, {
-        method: "GET",
-        redirect: "manual",
-      });
-      const cookies = res.headers?.getSetCookie?.() ?? [];
-      const pair = cookies.map((entry) => entry.split(";")[0]).filter(Boolean).join("; ");
-      if (pair) {
-        this.cookie = pair;
-        this.log("[api] authenticated against the host (browser-session cookie)");
-      } else {
-        this.authFailed = true;
-        this.degrade("auth", `host rejected the launch token (HTTP ${res.status}); API calls will fail`);
-      }
-    } catch (error) {
-      this.authFailed = true;
-      this.log(`[api] token exchange failed: ${error.message}`);
+  async #requireAuth() {
+    if (this.#life.signal.aborted) throw new ApiError({ code: "cancelled", message: "连接已关闭" });
+    if (this.authFailed) throw this.#authError;
+    if (this.token && !(await this.ensureAuth())) {
+      throw this.#authError ?? new ApiError({ code: "auth", message: "Host 身份验证失败" });
     }
-    return this.cookie;
   }
 
-  #headers(extra = {}) {
-    return { "content-type": "application/json", ...(this.cookie ? { cookie: this.cookie } : {}), ...extra };
+  #resetAuth() {
+    this.#authEpoch++;
+    this.cookie = this.operatorMux = this.#authPromise = this.#authError = null;
+    this.authFailed = false;
+  }
+
+  async #exchangeToken(epoch) {
+    try {
+      // Only the embedded runtime supplies this callback. Re-resolve on
+      // each new authentication epoch, never on each individual RPC.
+      if (this.refreshToken) {
+        const fresh = await this.refreshToken();
+        if (epoch !== this.#authEpoch || this.closed) return null;
+        if (fresh) this.token = fresh;
+      }
+      const token = encodeURIComponent(this.token);
+      const get = path => withDeadline(Math.min(this.connectTimeoutMs, this.timeoutMs), [this.#life.signal], async signal => {
+        const response = await this.fetchImpl(`${this.base}/${path}`, { method: "GET", redirect: "manual", signal });
+        discardBody(response);
+        return response;
+      });
+      let res, mux = null;
+      if (this.protocol === null || this.current) {
+        res = await get(`connect?token=${token}&interactions=answer`);
+        if (epoch !== this.#authEpoch) return null;
+        if (res.status === 302) {
+          const url = URL.parse(res.headers.get("location"), this.base);
+          if (!url || url.origin !== new URL(this.base).origin || url.username || url.password || !url.pathname.endsWith("/api/remote.mux")) {
+            throw new ApiError({ code: "auth", message: "Host 返回了无效的实时连接地址" });
+          }
+          mux = url.href.replace(/^http/, "ws");
+        } else if ([404, 405, 200].includes(res.status)) res = undefined;
+      }
+      res ??= await get(`?token=${token}`);
+      if (epoch !== this.#authEpoch) return null;
+      const cookies = res.headers?.getSetCookie?.() ?? [];
+      const pair = cookies.map((entry) => entry.split(";")[0]).filter(Boolean).join("; ");
+      if (res.status >= 500 || [408, 425, 429].includes(res.status)) {
+        throw new ApiError({ code: "http", status: res.status, message: `认证暂时不可用（HTTP ${res.status}）` });
+      }
+      if (!pair || res.status >= 400) {
+        throw new ApiError({ code: "auth", status: res.status, message: `Host 未接受访问令牌（HTTP ${res.status}）` });
+      }
+      this.cookie = pair;
+      this.operatorMux = mux;
+      this.#authError = null;
+      this.log(`[api] authenticated (${mux ? "operator" : "browser"})`);
+    } catch (error) {
+      if (epoch !== this.#authEpoch) return null;
+      this.#authError = error;
+      if (error.code === "auth") {
+        this.authFailed = true;
+        this.degrade("auth", error.message);
+        this.#publishConnectionState();
+      }
+      this.log(`[api] 认证失败：${error.code ?? "transport"}`);
+    }
+    return this.cookie;
   }
 
   // ---- protocol detection ------------------------------------------------
   /**
    * Detect the host generation once and cache it. The 0.1.5 form is probed
    * first; a 404 or an unclaimed namespace means the legacy dotted surface.
-   * Inconclusive failures (auth/transport) keep the legacy behaviour so old
-   * hosts are never sent the new envelope.
+   * An operator exchange is also evidence of a recent Host if the catalog
+   * probe fails for a reason other than an unclaimed endpoint.
    */
   async detectProtocol() {
     if (this.protocol !== null) return this.protocol;
-    if (this.#detectPromise === null) this.#detectPromise = this.#detect();
+    if (this.#detectPromise === null) {
+      const probe = this.#detect().finally(() => {
+        if (this.#detectPromise === probe) this.#detectPromise = null;
+      });
+      this.#detectPromise = probe;
+    }
     return this.#detectPromise;
   }
 
   async #detect() {
-    await this.ensureAuth();
+    const life = this.#life;
+    await this.#requireAuth();
+    const check = () => {
+      if (life.signal.aborted) throw new ApiError({ code: "cancelled", message: "已取消协议检测" });
+    };
+    check();
     let modernError = null;
     try {
       await this.#rawPost("session/list", { args: { _request: {} } });
-      this.#setProtocol(PROTOCOL_015);
-      return this.protocol;
     } catch (error) {
+      if (transient(error) || (this.token && [401, 403].includes(error.status))) throw error;
       modernError = error;
     }
+    if (!modernError) {
+      // A read-only probe distinguishes the split controllers even on a
+      // pristine Host with no Sessions. Never retry a mutating RPC to detect it.
+      try {
+        check();
+        const catalog = await this.#rawPost("models/catalog", { args: {} });
+        check();
+        if (Array.isArray(catalog?.groups)) this.#initialCatalog = catalog;
+        this.#setProtocol(this.#initialCatalog ? PROTOCOL_030 : PROTOCOL_015);
+      } catch (error) {
+        if (transient(error) || (this.token && [401, 403].includes(error.status))) throw error;
+        const missing = error.status === 404 || error.code === "gateway/lookup-not-found";
+        this.#setProtocol(this.operatorMux && !missing ? PROTOCOL_030 : PROTOCOL_015);
+      }
+      return this.protocol;
+    }
     try {
+      check();
       await this.#rawPost("host.describe", {});
+      check();
       this.#setProtocol(PROTOCOL_LEGACY);
       return this.protocol;
-    } catch { /* neither surface answered; classify from the modern error */ }
+    } catch (error) {
+      if (transient(error)) throw error;
+    }
     // Only an unclaimed endpoint (404) proves the modern surface is absent.
     // Anything else — auth, transport, argument shape — keeps the modern
     // contract, which is what every current host answers.
@@ -687,7 +828,7 @@ export class Api {
     if (!legacyOnly && (modernError?.status === 401 || modernError?.status === 403) && !this.token) {
       this.degrade("auth-missing", "Host 需要访问令牌：请用 --token / DSH_TUI_TOKEN 提供（dsh 自托管模式会自动注入）");
     }
-    this.#setProtocol(legacyOnly ? PROTOCOL_LEGACY : PROTOCOL_015);
+    this.#setProtocol(legacyOnly ? PROTOCOL_LEGACY : this.operatorMux ? PROTOCOL_030 : PROTOCOL_015);
     this.log(`[api] protocol detection inconclusive (${modernError?.status ?? modernError?.code ?? "error"}); assuming ${this.protocol}`);
     return this.protocol;
   }
@@ -698,22 +839,74 @@ export class Api {
   }
 
   // ---- raw transport -----------------------------------------------------
-  async #rawPost(method, payload) {
-    await this.ensureAuth();
-    let res;
-    try {
-      res = await this.fetchImpl(`${this.base}/api/${method}`, {
-        method: "POST",
-        headers: this.#headers(),
-        body: JSON.stringify({ type: "client-request", rpcId: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}`, method, payload }),
-      });
-    } catch (e) {
-      throw new ApiError({ code: "transport", message: `unreachable: ${e.message}` });
+  /** Authenticated, same-Host fetch. Read the body in `consume` to keep it
+   *  inside the deadline. Never follow redirects or replay a request body. */
+  async request(path, { signal, timeoutMs = this.timeoutMs, headers, ...options } = {}, consume = res => res) {
+    if (typeof path !== "string" || !path.startsWith("/api/")) {
+      throw new ApiError({ code: "protocol", message: "无效的 Host 接口路径" });
     }
-    if (!res.ok) throw new ApiError({ code: "http", status: res.status, message: `HTTP ${res.status}` });
-    const body = await res.json();
+    return withDeadline(timeoutMs, [signal, this.#life.signal], async deadline => {
+      await this.#requireAuth();
+      deadline.throwIfAborted();
+      const epoch = this.#authEpoch;
+      const start = performance.now();
+      const res = await this.fetchImpl(`${this.base}${path}`, {
+        ...options, signal: deadline, redirect: "manual",
+        headers: { ...headers, ...(this.cookie ? { cookie: this.cookie } : {}) },
+      });
+      deadline.throwIfAborted();
+      if (!res.ok) {
+        discardBody(res);
+        if (epoch === this.#authEpoch && [401, 403].includes(res.status)) this.#expireAuth(res.status);
+        throw new ApiError({ code: "http", status: res.status, message: `HTTP ${res.status}` });
+      }
+      this.latencyMs = Math.round(performance.now() - start);
+      return consume(res);
+    });
+  }
+
+  /** Return the Host's original export bytes. Writing them belongs to the UI. */
+  async exportSession(sessionId, format = "zip", { includeDescendants = false, ...options } = {}) {
+    if (typeof sessionId !== "string" || !sessionId || !["zip", "md", "markdown"].includes(format)) {
+      throw new ApiError({ code: "arguments", message: "无效的会话 ID 或导出格式" });
+    }
+    const zip = format === "zip";
+    const path = `/api/session.${zip ? "export" : "markdown"}?sessionId=${encodeURIComponent(sessionId)}`
+      + (zip && includeDescendants ? "&includeDescendants=true" : "");
+    return this.request(path, { method: "GET", timeoutMs: options.timeoutMs, signal: options.signal }, async res => {
+      const type = res.headers?.get?.("content-type")?.split(";")[0].trim().toLowerCase();
+      const allowed = zip ? ["application/zip", "application/octet-stream"] : ["text/markdown", "text/plain"];
+      if (type && !allowed.includes(type)) {
+        discardBody(res);
+        throw new ApiError({ code: "protocol", message: "Host 返回的不是所需的导出格式" });
+      }
+      return Buffer.from(await res.arrayBuffer());
+    });
+  }
+
+  async #rawPost(method, payload, { signal, timeoutMs } = {}) {
+    return this.request(`/api/${method}`, {
+      method: "POST", headers: { "content-type": "application/json" }, signal, timeoutMs,
+      body: JSON.stringify({ type: "client-request", rpcId: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}`, method, payload }),
+    }, res => this.#decode(method, res));
+  }
+
+  async #decode(method, res) {
+    let body;
+    if (res.headers?.get?.("content-type")?.startsWith("multipart/form-data")) {
+      const form = await res.formData();
+      body = JSON.parse(form.get("metadata"));
+      const [attachment] = body?.attachments ?? [];
+      const part = form.get(attachment?.part);
+      if (method !== "workspaceFiles/readBytes" || body?.attachments?.length !== 1 ||
+          attachment?.codec !== "bytes" || attachment.path?.length !== 1 || attachment.path[0] !== "data" ||
+          !(part instanceof Blob) || body.result?.value?.data !== null) {
+        throw new ApiError({ code: "protocol", message: "invalid binary response" });
+      }
+      body.result.value.data = Buffer.from(await part.arrayBuffer());
+    } else body = await res.json();
     if (body?.type !== "server-response") throw new ApiError({ code: "protocol", message: "bad envelope" });
-    if (!body.result?.ok) throw new ApiError(body.result.error);
+    if (!body.result?.ok) throw new ApiError(body.result?.error);
     return body.result.value;
   }
 
@@ -721,8 +914,8 @@ export class Api {
    * Invoke one 0.1.5 endpoint directly with an already-shaped args object.
    * Used by the adapter tables and by stream-backed replacements.
    */
-  async callModern(wire, args) {
-    return this.#rawPost(wire, { args: args ?? {} });
+  async callModern(wire, args, options) {
+    return this.#rawPost(wire, { args: args ?? {} }, options);
   }
 
   /**
@@ -730,44 +923,48 @@ export class Api {
    * host generation that renamed a field (0.1.2 `commands/execute:images` vs
    * 0.1.5 `submittedAttachments`); an arguments-invalid rejection retries it once.
    */
-  async #dispatch(entry, payload) {
+  async #dispatch(entry, payload, options) {
     try {
-      const value = await this.callModern(entry.wire, (entry.args ?? ((p) => p ?? {}))(payload ?? {}));
+      const value = await this.callModern(entry.wire, (entry.args ?? ((p) => p ?? {}))(payload ?? {}), options);
       return entry.result ? entry.result(value, payload ?? {}, this) : value;
     } catch (error) {
-      if (error?.code !== ARGUMENT_INVALID || typeof entry.compatArgs !== "function") throw error;
-      const value = await this.callModern(entry.wire, entry.compatArgs(payload ?? {}));
+      if (this.current || error?.code !== ARGUMENT_INVALID || typeof entry.compatArgs !== "function") throw error;
+      const value = await this.callModern(entry.wire, entry.compatArgs(payload ?? {}), options);
       return entry.result ? entry.result(value, payload ?? {}, this) : value;
     }
   }
 
   // ---- legacy call surface ----------------------------------------------
   /** Legacy unary call: `payload` is the pre-0.1.5 flat request body. */
-  async call(method, payload = {}) {
+  async call(method, payload = {}, options) {
+    const life = this.#life;
     await this.detectProtocol();
-    if (!this.modern) return this.#rawPost(method, payload);
-    const entry = METHODS_015[method];
+    if (life.signal.aborted) throw new ApiError({ code: "cancelled", message: "连接已重置" });
+    if (!this.modern) return this.#rawPost(method, payload, options);
+    const entry = this.methods[method];
     if (entry === undefined) {
       // Unknown method: best effort — slash the namespace and wrap as args.
       this.degrade("unknown-method", `未适配的接口 ${method}，已按 0.1.5 通用形式调用`);
-      return this.#rawPost(slash(method), { args: payload ?? {} });
+      return this.#rawPost(slash(method), { args: payload ?? {} }, options);
     }
-    if (typeof entry.invoke === "function") return entry.invoke(this, payload ?? {});
-    return this.#dispatch(entry, payload);
+    if (typeof entry.invoke === "function") return entry.invoke(this, payload ?? {}, options);
+    return this.#dispatch(entry, payload, options);
   }
 
   /** Typert gateway RPC: POST /api/<namespace>/<method> with an args payload. */
-  async rpcCall(method, payload = {}) {
+  async rpcCall(method, payload = {}, options) {
+    const life = this.#life;
     await this.detectProtocol();
-    if (!this.modern) return this.#rawPost(method, { args: payload ?? {} });
-    const entry = METHODS_015[method];
+    if (life.signal.aborted) throw new ApiError({ code: "cancelled", message: "连接已重置" });
+    if (!this.modern) return this.#rawPost(method, { args: payload ?? {} }, options);
+    const entry = this.methods[method];
     if (entry === undefined) {
       // Namespace calls (commands/list, messageFeedback/*, pluginInventory/list…)
       // already match the 0.1.5 wire form; only the arg renames below apply.
-      return this.#rawPost(method, { args: payload ?? {} });
+      return this.#rawPost(method, { args: payload ?? {} }, options);
     }
-    if (typeof entry.invoke === "function") return entry.invoke(this, payload ?? {});
-    return this.#dispatch(entry, payload);
+    if (typeof entry.invoke === "function") return entry.invoke(this, payload ?? {}, options);
+    return this.#dispatch(entry, payload, options);
   }
 
   // ---- history -----------------------------------------------------------
@@ -782,29 +979,35 @@ export class Api {
    * which keeps this stateless. The initial load has no cursor, so it uses the
    * follow snapshot — the same opening window the web client renders.
    */
-  async sessionHistory(payload = {}) {
+  async sessionHistory(payload = {}, options = {}) {
     const address = addressOf(payload);
     const maxMessages = payload.maxMessages;
     const beforeSeq = payload.beforeSeq;
     const cached = address.kind === "session" ? this.#cursorBySession.get(address.sessionId) : undefined;
-    const cut = beforeSeq ?? cached;
+    // Diagnostics can anchor the first page to the last durable event observed
+    // by the active follower. `lastSeq + 1` would exceed the Host's cursor.
+    const cut = payload.throughSeq ?? beforeSeq ?? cached;
     if (cut !== undefined) {
       try {
         const page = await this.callModern("session/page", {
           request: dense({ address, throughSeq: cut, beforeSeq, maxMessages }),
-        });
+        }, options);
         return asHistory(page);
       } catch (error) {
+        // The diagnostic reader must distinguish an incomplete scan from the
+        // true end of history, including when a backward page is rejected.
+        if (options.signal || payload.throughSeq != null) throw error;
         this.log(`[api] session/page(throughSeq=${cut}) failed: ${error.message}`);
+        if (transient(error) || error.code === "auth" || [401, 403].includes(error.status)) throw error;
         // A backwards page has no opening-window substitute; report "no more".
         if (beforeSeq !== undefined) return { events: [], hasMore: false };
       }
     }
     const frame = await this.streamOnce("session/follow", {
       request: dense({ address, maxMessages }),
-    });
+    }, options);
     if (address.kind === "session" && typeof frame?.cursor === "number") this.#cursorBySession.set(address.sessionId, frame.cursor);
-    return { events: frame?.records ?? [], hasMore: frame?.hasMore ?? false };
+    return asHistory(frame);
   }
 
   // ---- remote streams (/api/remote.mux) ---------------------------------
@@ -814,11 +1017,35 @@ export class Api {
    * / `{type:"cancel",streamId}`; host `{type:"item",streamId,value}` /
    * `{type:"end",streamId}` / `{type:"error",streamId,error}`.
    */
-  async streamOnce(endpoint, args, { timeoutMs = 8000 } = {}) {
+  async streamOnce(endpoint, args, { timeoutMs = 8000, signal: caller } = {}) {
     if (typeof this.WebSocketImpl !== "function") {
       throw new ApiError({ code: "transport", message: "no WebSocket implementation available" });
     }
-    await this.ensureAuth();
+    const signal = caller ? AbortSignal.any([caller, this.#life.signal]) : this.#life.signal;
+    await this.#requireAuth();
+    if (signal.aborted) throw new ApiError({ code: "cancelled", message: "连接已重置" });
+    if (this.operatorMux) {
+      // An operator cookie is bound to a single lifecycle socket. Even one-shot
+      // workspace/history snapshots must ride that socket, not open a second.
+      return new Promise((resolve, reject) => {
+        const finish = (fn, value) => {
+          signal.removeEventListener("abort", cancel);
+          clearTimeout(timer);
+          sub.close();
+          fn(value);
+        };
+        const cancel = () => finish(reject, new ApiError({ code: "cancelled", message: "连接已重置" }));
+        const fail = message => finish(reject, new ApiError({ code: "transport", message }));
+        const timer = setTimeout(() => fail(`等待 ${endpoint} 首帧超时`), timeoutMs);
+        const sub = this.subscribeRemote(endpoint, args, {
+          onItem: value => finish(resolve, value),
+          onError: error => finish(reject, new ApiError(error)),
+          onEnd: () => fail(`stream ${endpoint} ended before its first item`),
+          onUnavailable: fail,
+        });
+        signal.addEventListener("abort", cancel, { once: true });
+      });
+    }
     const streamId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}`;
     const socket = new this.WebSocketImpl(`${this.base.replace(/^http/, "ws")}/api/remote.mux`, this.cookie ? { headers: { cookie: this.cookie } } : undefined);
     return new Promise((resolve, reject) => {
@@ -826,12 +1053,15 @@ export class Api {
       const finish = (fn, value) => {
         if (settled) return;
         settled = true;
+        signal.removeEventListener("abort", cancel);
         clearTimeout(timer);
         try { socket.send?.(JSON.stringify({ type: "cancel", streamId })); } catch { /* already closed */ }
         try { socket.close?.(); } catch { /* already closed */ }
         fn(value);
       };
-      const timer = setTimeout(() => finish(reject, new ApiError({ code: "transport", message: `stream ${endpoint} timed out` })), timeoutMs);
+      const cancel = () => finish(reject, new ApiError({ code: "cancelled", message: "连接已重置" }));
+      signal.addEventListener("abort", cancel, { once: true });
+      const timer = setTimeout(() => finish(reject, new ApiError({ code: "transport", message: `等待 ${endpoint} 首帧超时` })), timeoutMs);
       socket.onopen = () => {
         try { socket.send(JSON.stringify({ type: "open", streamId, endpoint, payload: { args: args ?? {} } })); }
         catch (error) { finish(reject, new ApiError({ code: "transport", message: `stream open failed: ${error.message}` })); }
@@ -863,6 +1093,27 @@ export class Api {
   /** Session the open follow stream belongs to (null when none). */
   get followSessionId() { return this.follow?.sessionId ?? null; }
 
+  /** 0.3 live navigation. null tells the UI to fall back to workspace.list
+   *  until the next generation supplies a complete replacement baseline. */
+  followWorkspaces(onSnapshot) {
+    if (this.closed || !this.current) {
+      onSnapshot(null);
+      return () => {};
+    }
+    this.#workspaceFeed ??= new WorkspaceFeed();
+    return this.#workspaceFeed.subscribe(this, onSnapshot, () => { this.#workspaceFeed = null; });
+  }
+
+  async listWorkspaces() {
+    const live = this.#workspaceFeed?.current;
+    if (live) {
+      const value = await live;
+      if (value) return value;
+      throw new ApiError({ code: "transport", message: "工作区实时流已中断" });
+    }
+    return METHODS_015["workspace.list"].invoke(this);
+  }
+
   /**
    * Subscribe one extra logical Remote stream on the shared mux socket.
    *
@@ -875,7 +1126,7 @@ export class Api {
    *   - a reconnect re-opens it (the mux generation owns the streamIds);
    *   - a host that never answers the mux reports `onUnavailable` once.
    *
-   * `handlers` = `{onItem, onError, onEnd, onUnavailable}`; every callback is
+   * `handlers` = `{onOpen, onItem, onError, onEnd, onUnavailable, onDisconnect}`; every callback is
    * isolated so a consumer fault never kills the live socket.
    * @returns {{streamId:string|null, close:()=>void}}
    */
@@ -921,11 +1172,13 @@ export class Api {
       this.muxWs.send(JSON.stringify({ type: "open", streamId, endpoint: sub.endpoint, payload: { args: sub.args } }));
     } catch (error) {
       this.log(`[api] ${sub.endpoint} stream open failed: ${error.message}`);
-      this.#subUnavailable(sub, error.message);
+      queueMicrotask(() => this.#subUnavailable(sub, error.message));
       return;
     }
     sub.streamId = streamId;
+    sub.unavailable = false;
     this.remoteSubById.set(streamId, sub);
+    try { sub.handlers.onOpen?.(); } catch { /* never block other subscriptions */ }
   }
 
   #closeSub(sub) {
@@ -938,12 +1191,19 @@ export class Api {
   }
 
   #dropSubs() {
-    for (const sub of this.remoteSubs) sub.streamId = null;
     this.remoteSubById.clear();
+    for (const sub of [...this.remoteSubs]) {
+      sub.streamId = null;
+      try { sub.handlers.onDisconnect?.(); } catch { /* never block reconnection */ }
+    }
   }
 
   /** One frame for a UI-owned subscription (never throws into the socket). */
   #onSubFrame(sub, frame) {
+    if (frame.type === "error" || frame.type === "end") {
+      this.remoteSubById.delete(sub.streamId);
+      sub.streamId = null;
+    }
     try {
       if (frame.type === "item") sub.handlers.onItem?.(frame.value);
       else if (frame.type === "error") sub.handlers.onError?.(frame.error ?? { message: `${sub.endpoint} failed` });
@@ -1014,7 +1274,7 @@ export class Api {
           if (this.follow !== follow) return; // replaced/stopped meanwhile
           if (this.modern) this.#openFollow();
           else this.degrade("session-follow", "该 Host 不支持 session/follow 实时流（旧协议），对话保持轮询刷新");
-        });
+        }).catch(() => { /* connectMux retries detection and opens the active follow */ });
         return follow;
       }
       // Pre-0.1.5 hosts still forward `session/event` over /api/events.mux, so
@@ -1037,6 +1297,8 @@ export class Api {
   }
 
   #closeFollow(follow) {
+    follow.jobs?.close();
+    follow.state?.close();
     const streamId = follow.streamId;
     follow.streamId = null;
     follow.attemptId = null;
@@ -1056,9 +1318,27 @@ export class Api {
     if (follow.streamId !== null) return;
     const streamId = mintId("follow");
     follow.streamId = streamId;
+    if (this.current && !follow.jobs) {
+      const sessionId = follow.sessionId;
+      const request = { sessionId };
+      follow.jobs = this.subscribeRemote("job/list", { request }, {
+        onItem: row => {
+          if (row.type === "rows") this.#deliver({ type: "session/jobs", sessionId, jobs: row.jobs });
+        },
+        onError: err => this.degrade("jobs", `后台任务流不可用：${err.message}`),
+      });
+      follow.state = this.subscribeRemote("session/observeState", { request }, {
+        onItem: state => {
+          this.#deliver({ type: "session/queue", sessionId, items: state.queue ?? [] });
+          this.#deliver({ type: "host/session-status", sessionId, running: state.running === true });
+        },
+        onError: err => this.degrade("queue", `消息队列流不可用：${err.message}`),
+      });
+    }
     const args = {
       request: dense({
         address: { kind: "session", sessionId: follow.sessionId },
+        activate: this.current ? true : undefined,
         maxMessages: follow.maxMessages,
         // 0.1.5 declares the literal `true`; omit it rather than sending false.
         assistantStream: follow.assistantStream ? true : undefined,
@@ -1217,8 +1497,11 @@ export class Api {
     } catch (error) {
       // Losing the answer would leave the Host waterfall blocked: put it back
       // so the caller's toast and a retry can still resolve it.
-      this.remoteState.pending.set(pending.eventId, pending);
-      this.degrade("answer-failed", `回答上报失败（${error?.message ?? error}）；该请求仍由 Host 挂起`);
+      if (!this.closed) {
+        this.remoteState.answered.delete(pending.eventId);
+        this.remoteState.pending.set(pending.eventId, pending);
+        this.degrade("answer-failed", `回答上报失败（${error?.message ?? error}）；请检查 Host 上的待处理请求`);
+      }
       throw error;
     }
   }
@@ -1234,19 +1517,10 @@ export class Api {
   }
 
   async #respondEnvelope(rpcId, result) {
-    await this.ensureAuth();
-    let res;
-    try {
-      res = await this.fetchImpl(`${this.base}/api/respond`, {
-        method: "POST",
-        headers: this.#headers(),
-        body: JSON.stringify({ type: "client-response", rpcId, result }),
-      });
-    } catch (e) {
-      throw new ApiError({ code: "transport", message: `respond unreachable: ${e.message}` });
-    }
-    if (!res.ok) throw new ApiError({ code: "http", status: res.status, message: `respond HTTP ${res.status}` });
-    const receipt = await res.json();
+    const receipt = await this.request("/api/respond", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "client-response", rpcId, result }),
+    }, res => res.json());
     if (receipt?.accepted === false) {
       throw new ApiError({ code: "response-rejected", message: receipt.reason ?? "response rejected" });
     }
@@ -1276,17 +1550,101 @@ export class Api {
   }
 
   async #connectWhenReady(kind) {
-    await this.detectProtocol();
-    await this.ensureAuth();
-    if (this.modern) {
-      // Both live channels share one socket: the second call must not open
-      // another generation (that would double every frame and leave a zombie
-      // client holding deliveries).
-      if (kind === "host") return;
-      this.#connectRemote();
+    const state = this.connectionState[kind];
+    if (this.closed || state.opening || state.ws || state.timer || state.unsupported || (this.modern && kind === "host")) return;
+    if (this.authFailed) { this.#publishConnectionState(); return; }
+    state.opening = true;
+    this.#publishConnectionState();
+    try {
+      await this.detectProtocol();
+      if (this.closed || state !== this.connectionState[kind] || (this.modern && kind === "host")) return;
+      await this.#requireAuth();
+      if (this.closed || state !== this.connectionState[kind] || this.authFailed) return;
+      if (typeof this.WebSocketImpl !== "function") {
+        this.#markStreamsUnsupported("当前环境不支持 WebSocket");
+        return;
+      }
+      this.#openSocket(kind);
+    } catch (error) {
+      if (this.closed || state !== this.connectionState[kind]) return;
+      if (kind === "mux") this.#dropSubs();
+      if (this.authFailed) this.#publishConnectionState();
+      else {
+        if (kind === "mux" && this.operatorMux) this.#resetAuth();
+        this.#retry(kind, error instanceof ApiError ? error.message : "实时连接建立失败");
+      }
+    } finally {
+      state.opening = false;
+    }
+  }
+
+  // An expired cookie invalidates its socket too. Ignore late 401s from an
+  // older epoch, and only re-authenticate; the failed request is never replayed.
+  #expireAuth(status) {
+    if (this.closed) return;
+    this.#resetAuth();
+    if (!this.token) {
+      this.authFailed = true;
+      this.#authError = new ApiError({ code: "auth", status, message: `Host 需要访问令牌（HTTP ${status}）` });
+      this.degrade("auth-missing", "Host 需要访问令牌：请用 --token / DSH_TUI_TOKEN 提供");
+    }
+    for (const [kind, state] of Object.entries(this.connectionState)) {
+      if (!state.ws) continue;
+      this.#dropSocket(kind);
+      if (!this.authFailed) this.#retry(kind, `Host 认证已失效（HTTP ${status}）`);
+    }
+    if (this.authFailed) this.#publishConnectionState();
+  }
+
+  #retry(kind, reason) {
+    const state = this.connectionState[kind];
+    if (this.closed || state.unsupported || state.timer || this.authFailed) return;
+    const delay = state.retryDelay;
+    state.reason = reason;
+    state.retryAt = Date.now() + delay;
+    state.attempt++;
+    state.retryDelay = Math.min(delay * 2, 15_000);
+    state.timer = setTimeout(() => {
+      state.timer = state.retryAt = null;
+      void this.#connectWhenReady(kind);
+    }, delay);
+    state.timer.unref?.();
+    this.log(`[api] ${kind}：${reason}，${delay} 毫秒后重连`);
+    this.#publishConnectionState();
+  }
+
+  #dropSocket(kind) {
+    const state = this.connectionState[kind];
+    const ws = state.ws;
+    state.ws = null; // disown first: close() may call onclose synchronously
+    state.connected = false;
+    clearTimeout(state.handshake);
+    clearTimeout(state.timer);
+    state.timer = state.retryAt = state.handshake = null;
+    if (this.ws === ws) this.ws = null;
+    if (kind === "mux") {
+      this.muxWs = null;
+      this.remoteState.clientId = this.remoteState.events = this.remoteState.control = null;
+      if (this.follow) {
+        this.follow.streamId = this.follow.attemptId = null;
+        this.follow.nextIndex = 0;
+      }
+      this.#dropSubs();
+      if (this.operatorMux) this.#resetAuth();
+    } else this.hostWs = null;
+    try { ws?.close(); } catch { /* already closed */ }
+  }
+
+  #socketLost(kind, reason) {
+    const state = this.connectionState[kind];
+    this.#dropSocket(kind);
+    // Pre-0.3 Hosts that never accept remote.mux historically poll instead.
+    // For a current Host even a failed first upgrade is retriable.
+    if (this.protocol === PROTOCOL_015 && !state.everOpened) {
+      this.#markStreamsUnsupported(reason);
       return;
     }
-    this.#connect(this.wsUrl(kind === "mux" ? "events.mux" : "events.host"), kind);
+    this.#retry(kind, reason);
   }
 
   wsUrl(path) {
@@ -1299,43 +1657,40 @@ export class Api {
    * object and answers `{type:"ready", clientId, host}` first; `session/control`
    * opens with an empty args object and answers its baseline first.
    */
-  #connectRemote() {
-    if (this.closed) return;
-    const state = this.connectionState.mux;
-    if (state.unsupported) return;
-    if (typeof this.WebSocketImpl !== "function") {
-      this.#markStreamsUnsupported("no WebSocket implementation available");
-      return;
-    }
-    if (state.ws !== null) return; // one generation at a time
-    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+  #openSocket(kind) {
+    const state = this.connectionState[kind];
     const options = this.cookie ? { headers: { cookie: this.cookie } } : undefined;
-    let ws;
-    try {
-      ws = new this.WebSocketImpl(`${this.base.replace(/^http/, "ws")}/api/remote.mux`, options);
-    } catch (error) {
-      this.#markStreamsUnsupported(`remote mux socket failed: ${error.message}`);
-      return;
-    }
+    const url = this.modern ? this.operatorMux ?? this.wsUrl("remote.mux") : this.wsUrl(`events.${kind}`);
+    const ws = new this.WebSocketImpl(url, options);
     state.ws = ws;
-    this.muxWs = ws;
+    if (kind === "mux") this.muxWs = ws;
+    else this.hostWs = ws;
     this.ws = ws; // most recent socket (diagnostics only)
-    this.remoteState.clientId = null;
-    this.remoteState.events = null;
-    this.remoteState.control = null;
-    const openStream = (endpoint) => {
-      const streamId = mintId("stream");
-      try { ws.send(JSON.stringify({ type: "open", streamId, endpoint, payload: { args: {} } })); }
-      catch (error) { this.log(`[api] ${endpoint} stream open failed: ${error.message}`); return null; }
-      return streamId;
+    const lost = reason => {
+      if (state.ws === ws && !this.closed) this.#socketLost(kind, reason);
     };
+    state.handshake = setTimeout(() => lost("实时连接建立超时"), this.connectTimeoutMs);
+    state.handshake.unref?.();
+    ws.onerror = () => lost("实时连接发生错误");
+    ws.onclose = event => lost(`实时连接已断开（${event?.code ?? "未知"}）`);
     ws.onopen = () => {
       if (state.ws !== ws || this.closed) return;
+      if (this.modern) {
+        const openStream = endpoint => {
+          const streamId = mintId("stream");
+          ws.send(JSON.stringify({ type: "open", streamId, endpoint, payload: { args: {} } }));
+          return streamId;
+        };
+        try {
+          this.remoteState.events = openStream("$events");
+          this.remoteState.control = openStream("session/control");
+        } catch { lost("无法打开实时事件流"); return; }
+      }
       state.connected = true;
       state.everOpened = true;
-      state.retryDelay = 500;
-      this.remoteState.events = openStream("$events");
-      this.remoteState.control = openStream("session/control");
+      // A successful upgrade alone doesn't prove the operator peer is alive.
+      if (!this.current) this.#socketReady(state);
+      if (!this.modern) { this.#publishConnectionState(); return; }
       // A fresh generation re-opens the active session's follow stream; the Host
       // answers with a new snapshot whose records the UI's seq guard reconciles.
       if (this.follow !== null) {
@@ -1347,7 +1702,7 @@ export class Api {
       }
       // UI-owned side streams (e.g. workspaceFiles/changes) belong to this
       // socket generation too: reopen each one so a reconnect resumes the feed.
-      for (const sub of this.remoteSubs) this.#openSub(sub);
+      for (const sub of this.remoteSubs) if (sub.streamId === null) this.#openSub(sub);
       this.log("[api] remote mux connected ($events + session/control)");
       this.#publishConnectionState();
     };
@@ -1355,39 +1710,20 @@ export class Api {
       if (state.ws !== ws || this.closed) return;
       let frame;
       try { frame = JSON.parse(String(m.data)); } catch { return; }
-      this.#onRemoteFrame(frame);
-    };
-    ws.onclose = () => {
-      if (state.ws !== ws) return;
-      state.connected = false;
-      state.ws = null;
-      this.remoteState.clientId = null;
-      this.remoteState.events = null;
-      this.remoteState.control = null;
-      // The follow stream died with the socket: the next generation re-opens it.
-      if (this.follow !== null) {
-        this.follow.streamId = null;
-        this.follow.attemptId = null;
-        this.follow.nextIndex = 0;
+      if (this.modern) this.#onRemoteFrame(frame);
+      else if (frame?.type === "server-request") {
+        const payload = { ...frame.payload, __rpcId: frame.rpcId };
+        if (kind === "mux") this.onFrame(payload);
+        else this.onHostFrame(payload);
       }
-      this.#dropSubs();
-      this.#publishConnectionState();
-      if (this.closed || state.unsupported) return;
-      if (!state.everOpened) {
-        // Nothing ever answered on this host: give up once (visible toast) and
-        // let the pollers carry the UI instead of reconnecting forever.
-        this.#markStreamsUnsupported("0.1.5 remote mux unreachable");
-        return;
-      }
-      const delay = state.retryDelay;
-      this.log(`[api] remote mux closed, reconnecting in ${delay}ms`);
-      state.timer = setTimeout(() => {
-        state.timer = null;
-        this.#connectRemote();
-      }, delay);
-      state.retryDelay = Math.max(500, Math.min(delay * 2, 15000));
     };
-    ws.onerror = () => { /* onclose follows */ };
+  }
+
+  #socketReady(state) {
+    clearTimeout(state.handshake);
+    state.handshake = state.reason = null;
+    state.retryDelay = 500;
+    state.attempt = 0;
   }
 
   /** One wire item from the Remote mux: dispatch it to the owning logical stream. */
@@ -1405,7 +1741,7 @@ export class Api {
     if (streamId === this.remoteState.events) {
       if (frame.type === "item") this.#onRemoteEvent(frame.value);
       else if (frame.type === "error") this.#onRemoteStreamError("$events", frame.error);
-      else if (frame.type === "end") this.#markStreamsUnsupported("$events stream ended (host has no forwarded event source)");
+      else if (frame.type === "end") this.#onRemoteStreamError("$events", { message: "实时事件流已结束" });
       return;
     }
     if (streamId === this.remoteState.control) {
@@ -1425,6 +1761,10 @@ export class Api {
    */
   #deliver(frame) {
     try {
+      if (frame.type === "host/session-status") {
+        if (frame.running) this.runningSessions.add(frame.sessionId);
+        else this.runningSessions.delete(frame.sessionId);
+      }
       if (typeof frame?.type === "string" && frame.type.startsWith("host/")) this.onHostFrame(frame);
       else this.onFrame(frame);
     } catch (error) {
@@ -1436,7 +1776,7 @@ export class Api {
   #onRemoteEvent(value) {
     if (value?.type === "ready") {
       this.remoteState.clientId = value.clientId;
-      this.connectionState.mux.connected = true;
+      this.#socketReady(this.connectionState.mux);
       this.log(`[api] $events ready (clientId ${String(value.clientId).slice(0, 8)}, home ${value.host?.home ?? "?"})`);
       this.#publishConnectionState();
       return;
@@ -1480,13 +1820,19 @@ export class Api {
     const apiError = new ApiError(error ?? { code: "stream", message: `${endpoint} stream failed` });
     this.log(`[api] ${endpoint} stream error: ${apiError.message}`);
     this.#deliver({ type: "stream/error", message: apiError.message });
-    if (endpoint === "$events") this.#markStreamsUnsupported(apiError.message);
+    if (endpoint === "$events") {
+      if (this.current && apiError.code !== "gateway/lookup-not-found") this.#socketLost("mux", apiError.message);
+      else this.#markStreamsUnsupported(apiError.message);
+    }
   }
 
   /** The mux cannot carry live frames here: say so once and poll instead. */
   #markStreamsUnsupported(reason) {
     const mux = this.connectionState.mux;
     const host = this.connectionState.host;
+    this.#dropSocket("mux");
+    this.#dropSocket("host");
+    mux.reason = reason;
     if (!mux.unsupported) mux.unsupported = true;
     // The Host-event channel rides the same socket on 0.1.5, so it is gone too.
     host.unsupported = true;
@@ -1505,65 +1851,22 @@ export class Api {
     this.#publishConnectionState();
   }
 
-  #connect(url, kind) {
-    if (this.closed) return;
-    const state = this.connectionState[kind];
-    if (state.unsupported) return;
-    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
-    const options = this.cookie ? { headers: { cookie: this.cookie } } : undefined;
-    const ws = new this.WebSocketImpl(url, options);
-    state.ws = ws;
-    if (kind === "mux") this.muxWs = ws;
-    else this.hostWs = ws;
-    this.ws = ws; // most recent socket (diagnostics only)
-    ws.onopen = () => {
-      if (state.ws !== ws || this.closed) return;
-      state.connected = true;
-      state.everOpened = true;
-      state.retryDelay = 500;
-      this.log(`[api] ${kind} stream connected`);
-      this.#publishConnectionState();
-    };
-    ws.onmessage = (m) => {
-      if (state.ws !== ws || this.closed) return;
-      let body;
-      try { body = JSON.parse(String(m.data)); } catch { return; }
-      if (body?.type !== "server-request") return;
-      const frame = body.payload ?? {};
-      frame.__rpcId = body.rpcId; // answerable frames: respond() echoes this id
-      if (kind === "mux") this.onFrame(frame);
-      else this.onHostFrame(frame);
-    };
-    ws.onclose = () => {
-      if (state.ws !== ws) return;
-      state.connected = false;
-      state.ws = null;
-      this.#publishConnectionState();
-      if (this.closed || state.unsupported) return;
-      // The legacy event downlinks do not exist on a 0.1.5 host: stop retrying
-      // (and say so once) instead of reconnecting forever.
-      if (!state.everOpened && this.modern) {
-        this.#markStreamsUnsupported(`${kind} 事件流在该 Host 上不可用`);
-        return;
-      }
-      const delay = state.retryDelay;
-      this.log(`[api] ${kind} stream closed, reconnecting in ${delay}ms`);
-      state.timer = setTimeout(() => {
-        state.timer = null;
-        this.#connect(url, kind);
-      }, delay);
-      state.retryDelay = Math.min(delay * 2, 15000);
-    };
-    ws.onerror = () => { /* onclose follows */ };
-  }
-
   #publishConnectionState() {
-    const mux = this.connectionState.mux.connected;
-    // On 0.1.5 both downlinks share the Remote mux socket.
-    const host = this.modern ? mux : this.connectionState.host.connected;
-    const gone = this.connectionState.mux.unsupported && this.connectionState.host.unsupported;
-    this.connected = mux;
-    this.onStateChange(mux && host ? "connected" : (mux || host ? "degraded" : (gone && this.modern ? "polling" : "disconnected")));
+    const { mux, host } = this.connectionState;
+    const focus = !this.modern && mux.connected ? host : mux;
+    this.connected = mux.connected && !mux.handshake;
+    let state = "disconnected";
+    if (this.authFailed) state = "auth-failed";
+    else if (mux.unsupported) state = "polling";
+    else if (this.connected && (this.modern || host.connected)) state = "connected";
+    else if (this.connected || host.connected) state = "degraded";
+    else if (focus.attempt) state = "reconnecting";
+    else if (focus.opening || focus.ws) state = "connecting";
+    const info = {
+      attempt: focus.attempt, retryAt: focus.retryAt, latencyMs: this.latencyMs,
+      reason: this.authFailed ? this.#authError?.message : focus.reason,
+    };
+    try { this.onStateChange(state, info); } catch { /* a UI fault must not stop retries */ }
   }
 
   /** Cache the list hints the derived endpoints need (cursor cut/model selection). */
@@ -1571,9 +1874,10 @@ export class Api {
     for (const item of value?.items ?? []) {
       if (!item?.sessionId) continue;
       const hints = item.projections;
+      if (item.agentPreset === undefined && hints?.values?.agentPreset) item.agentPreset = hints.values.agentPreset;
       if (typeof hints?.asOfSeq === "number" && hints.asOfSeq >= 0) this.#cursorBySession.set(item.sessionId, hints.asOfSeq);
       const selection = hints?.values?.modelSelection;
-      const current = selection?.current ?? selection?.pending ?? (selection?.provider ? selection : undefined);
+      const current = selection?.next ?? selection?.lastUsed ?? selection?.current ?? selection?.pending ?? (selection?.provider ? selection : undefined);
       if (current?.provider && current?.model) this.#selectionBySession.set(item.sessionId, current);
     }
     return value;
@@ -1588,37 +1892,62 @@ export class Api {
     if (this.closed) return;
     const state = this.connectionState.mux;
     if (state.unsupported) return;
-    state.retryDelay = 0;
-    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
-    if (state.ws) {
-      try { state.ws.close(); } catch { /* already closed */ }
-    } else if (this.modern) {
-      this.#connectRemote();
-    } else {
-      this.#connect(this.wsUrl("events.mux"), "mux");
-    }
+    this.#dropSocket("mux");
+    void this.#connectWhenReady("mux");
   }
 
-  get muxConnected() { return this.connectionState.mux.connected; }
-  get hostConnected() { return this.modern ? this.connectionState.mux.connected : this.connectionState.host.connected; }
+  /** Replace an expired launch token, or retry now with the original token.
+   *  Keep logical subscriptions, never queued copies of RPCs. */
+  reconnect({ token } = {}) {
+    if (this.closed) return;
+    this.#life.abort();
+    this.#life = new AbortController();
+    this.#dropSocket("mux");
+    this.#dropSocket("host");
+    this.connectionState = { mux: channel(), host: channel() };
+    this.#resetAuth();
+    if (token !== undefined) { this.token = token; this.refreshToken = null; }
+    this.latencyMs = null;
+    this.#detectPromise = null;
+    this.#initialCatalog = undefined;
+    this.protocol = this.#configuredProtocol;
+    this.#degraded.clear();
+    this.connectMux();
+    this.connectHost();
+  }
+
+  get muxConnected() { return this.connected; }
+  get hostConnected() { return this.modern ? this.connected : this.connectionState.host.connected; }
 
   close() {
+    if (this.closed) return;
     this.closed = true;
+    this.#life.abort();
     this.stopFollow();
     // A pending Host waterfall blocks the agent until somebody answers. On exit
     // nobody will: delegate each one (`next`) so the Host fails closed with
     // "no approval channel available" instead of hanging the turn forever.
-    for (const pending of [...this.remoteState.pending.values()]) {
-      void this.#answerRemote(pending, { kind: "next" }).catch((error) => this.log(`[api] could not release ${pending.eventId}: ${error.message}`));
+    const { clientId, pending } = this.remoteState;
+    if (clientId !== null) for (const eventId of pending.keys()) {
+      // The main request scope has been cancelled. Send only this best-effort
+      // release with the current cookie; never start a new auth exchange on exit.
+      const method = "$events/result";
+      const payload = { args: { clientId, eventId, outcome: { kind: "next" } } };
+      void withDeadline(2_000, [], async signal => {
+        const res = await this.fetchImpl(`${this.base}/api/${method}`, {
+          method: "POST", redirect: "manual", signal,
+          headers: { "content-type": "application/json", ...(this.cookie ? { cookie: this.cookie } : {}) },
+          body: JSON.stringify({ type: "client-request", rpcId: mintId("release"), method, payload }),
+        });
+        discardBody(res);
+      }).catch(error => this.log(`[api] could not release ${eventId}: ${error.message}`));
     }
-    this.remoteState.pending.clear();
-    for (const state of Object.values(this.connectionState)) {
-      if (state.timer) clearTimeout(state.timer);
-      state.timer = null;
-      state.connected = false;
-      try { state.ws?.close(); } catch { /* already closed */ }
-      state.ws = null;
-    }
+    pending.clear();
+    for (const sub of [...this.remoteSubs]) this.#subUnavailable(sub, "连接已关闭");
+    this.remoteSubs.clear();
+    this.#dropSocket("mux");
+    this.#dropSocket("host");
+    this.#resetAuth();
     this.connected = false;
   }
 }

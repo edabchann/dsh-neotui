@@ -13,6 +13,19 @@ export function wrapIndex(index, length) {
   return ((index % length) + length) % length;
 }
 
+// Shared by context menus and fuzzy pickers. The title has priority over a
+// long shortcut or hint; the caller owns the two outer border cells.
+export function drawChoiceRow(screen, x, y, width, label, { selected, hint, fg = T.TXT, bg = T.BG2 } = {}) {
+  if (width <= 0) return;
+  const fill = selected ? T.MENUSEL : bg;
+  screen.hline(x, x + width - 1, y, ' ', { bg: fill });
+  const available = width - 2;
+  const right = hint && available >= 12 ? truncate(hint, Math.floor(available * 0.45)) : '';
+  const style = { fg: selected ? T.SELFG : fg, bg: fill, attrs: selected ? 1 : 0 };
+  screen.text(x + 1, y, truncate(label, available - (right ? strWidth(right) + 2 : 0)), style);
+  if (right) screen.text(x + width - 1 - strWidth(right), y, right, { fg: selected ? T.SELFG : T.DIM, bg: fill });
+}
+
 export class Widget {
   constructor({ x = 0, y = 0, w = 0, h = 0 } = {}) {
     this.x = x; this.y = y; this.w = w; this.h = h;
@@ -44,6 +57,11 @@ export class ScrollView extends Widget {
     this.onWheel = null;                    // optional custom wheel handler
     this.showScrollbar = opts.showScrollbar ?? true;
     this.title = opts.title ?? "";
+    // Opt-in surfaces only. Ordinary prose, code and diff segments retain
+    // their own inline colours and never imply a whole-row selection.
+    this.bg = opts.bg;
+    this.rowBg = opts.rowBg;
+    this.rowFg = opts.rowFg;
   }
   setLines(lines, { keep = false } = {}) {
     const atBottom = this.autoScroll && this.follow && this.scrollY + this.h >= this.lines.length - 1 || (keep && this.scrollY + this.h >= this.lines.length);
@@ -59,6 +77,11 @@ export class ScrollView extends Widget {
   }
   contentHeight() { return Math.max(this.lines.length, 0); }
   maxScroll() { return Math.max(0, this.lines.length - this.h); }
+  reveal(index) {
+    if (index < 0 || this.h <= 0) return;
+    const offset = Math.min(index, Math.max(this.scrollY, index - this.h + 1));
+    this.scrollY = Math.max(0, Math.min(this.maxScroll(), offset));
+  }
   scroll(dy) {
     const before = this.scrollY;
     this.anchorLock = null; // explicit scroll releases the click anchor
@@ -67,22 +90,23 @@ export class ScrollView extends Widget {
     return this.scrollY !== before;
   }
   render(screen) {
-    if (!this.visible) return;
+    if (!this.visible || this.w <= 0 || this.h <= 0) return;
     const y0 = this.y;
+    const base = typeof this.bg === 'function' ? this.bg() : this.bg;
     for (let i = 0; i < this.h; i++) {
       const lineIdx = this.scrollY + i;
       const line = this.lines[lineIdx];
-      if (!line) {
-        screen.hline(this.x, this.x + this.w - 1, y0 + i, " ", {});
-        continue;
-      }
+      const bg = line ? this.rowBg?.(lineIdx, line) ?? base : base;
+      if (bg != null || !line) screen.hline(this.x, this.x + this.w - 1, y0 + i, ' ', { bg });
+      if (!line) continue;
+      const fg = this.rowFg?.(lineIdx, line);
       let px = this.x;
       for (const seg of line) {
         const w = strWidth(seg.t);
         if (w === 0) continue;
         if (px >= this.x + this.w) break;
         const style = {
-          fg: seg.fg, bg: seg.bg,
+          fg: fg ?? seg.fg, bg: seg.bg,
           attrs: (seg.bold ? 1 : 0) | (seg.dim ? 2 : 0) | (seg.italic ? 4 : 0) | (seg.underline ? 8 : 0) | (seg.strike ? 32 : 0) | (seg.reverse ? 16 : 0),
           link: seg.link,
         };
@@ -105,7 +129,7 @@ export class ScrollView extends Widget {
         screen.put(sbX, y0 + i, inThumb ? "█" : inTrack ? "░" : " ", { fg: inThumb ? T.SCROLLTHUMB : T.SCROLLTRACK });
       }
     }
-    if (this.title) screen.text(this.x, y0, this.title, { fg: T.DIM, attrs: 8 });
+    if (this.title) screen.text(this.x, y0, truncate(this.title, this.w), { fg: T.DIM, attrs: 8 });
   }
   onMouse(ev) {
     if (ev.kind === "wheel-up") return this.scroll(-3);
@@ -154,8 +178,10 @@ export class List extends ScrollView {
     this.selected = 0;
     this.onSelect = opts.onSelect ?? null;   // (item, ev) => void
     this.onContext = opts.onContext ?? null; // (item, ev) => void
-    this.selFg = opts.selFg ?? T.SELFG;
-    this.selBg = opts.selBg ?? T.ACCENT2;
+    this.selFg = opts.selFg;
+    this.selBg = opts.selBg;
+    this.rowBg = i => i === this.selected ? this.selBg ?? T.MENUSEL : opts.rowBg?.(i, this.lines[i]);
+    this.rowFg = i => i === this.selected ? this.selFg ?? T.SELFG : opts.rowFg?.(i, this.lines[i]);
     this.cursorFg = opts.cursorFg ?? T.CURSORFG;
     this.cursorBg = opts.cursorBg ?? T.CURSORBG;
     // Finite option lists wrap by default (↑ on the first reaches the last).
@@ -182,28 +208,7 @@ export class List extends ScrollView {
   scrollToSelected() {
     if (this.items.length === 0) { this.selected = 0; this.scrollY = 0; return; }
     this.selected = Math.max(0, Math.min(this.items.length - 1, this.selected));
-    if (this.selected < this.scrollY) this.scrollY = this.selected;
-    else if (this.selected >= this.scrollY + this.h) this.scrollY = this.selected - this.h + 1;
-    this.scrollY = Math.max(0, Math.min(this.maxScroll(), this.scrollY));
-  }
-  render(screen) {
-    super.render(screen);
-    const y = this.y + this.selected - this.scrollY;
-    if (y < this.y || y >= this.y + this.h) return;
-    const line = this.lines[this.selected] ?? [];
-    screen.fillRect(this.x, y, this.x + this.w - 1, y, " ", { bg: this.selBg });
-    let px = this.x;
-    for (const seg of line) {
-      if (px >= this.x + this.w) break;
-      const tx = truncate(seg.t, this.x + this.w - px);
-      screen.text(px, y, tx, {
-        fg: this.selFg,
-        bg: this.selBg,
-        attrs: seg.bold ? 1 : 0,
-        link: seg.link,
-      });
-      px += strWidth(tx);
-    }
+    this.reveal(this.selected);
   }
   move(delta) {
     if (this.items.length === 0) return false;
@@ -262,7 +267,7 @@ export class Input extends Widget {
     this.onEnter = opts.onEnter ?? null;
     this.onChange = null;
     this.placeholder = opts.placeholder ?? "";
-    this.fg = opts.fg ?? 0xd4d8dd;
+    this.fg = opts.fg;
     this.bg = opts.bg ?? -1;
     this.border = opts.border ?? T.BORDER2;
     this.multi = opts.multi ?? false;
@@ -404,15 +409,17 @@ export class Input extends Widget {
    */
   #hostNames(dirDisplay, token, retry) {
     const files = this.app?.files;
-    if (files?.usable !== true) return null;
-    if (this.#hostQuery(dirDisplay) === null) return null;   // /abs, ~, .. → local
+    const fallback = this.app?.localHost === false || this.app?.api?.modern ? [] : null;
+    if (files?.usable !== true) return fallback;
+    if (this.#hostQuery(dirDisplay) === null) return fallback;
     const query = String(token ?? "");
     const cached = files.peekRefs(query);
     if (cached === null) {
       // First Tab for this token: ask the Host, then complete from its answer.
       const snapshot = this.value;
+      const session = this.app.currentSession;
       void files.references(query).then((result) => {
-        if (this.value !== snapshot) return;                 // the user kept typing
+        if (this.value !== snapshot || this.app.currentSession !== session) return;
         if (result.ok) retry();
       }).catch(() => {});
       return "pending";
@@ -628,12 +635,14 @@ export class Input extends Widget {
     return start;
   }
   render(screen) {
+    if (this.w <= 0) { this.cursorCell = null; return; }
     if (!this.multi) {
       // single-line: horizontal scroll (search/rename/picker inputs)
       screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y, " ", { bg: this.bg });
-      const promptW = strWidth(this.prompt);
+      const prompt = truncate(this.prompt, this.w - 1);
+      const promptW = strWidth(prompt);
       const inner = Math.max(0, this.w - promptW - 2);
-      screen.text(this.x, this.y, this.prompt, { fg: T.ACCENT, bg: this.bg });
+      screen.text(this.x, this.y, prompt, { fg: T.ACCENT, bg: this.bg });
       if (this.value === "" && this.placeholder) {
         screen.text(this.x + promptW, this.y, truncate(this.placeholder, inner), { fg: T.FAINT, bg: this.bg });
         this.cursorCell = { x: this.x + promptW, y: this.y };
@@ -650,7 +659,7 @@ export class Input extends Widget {
       }
       const visible = truncate(cps.slice(startIdx).join(""), inner);
       const drawn = this.masked ? "•".repeat(graphemes(visible).length) : visible;
-      screen.text(this.x + promptW, this.y, drawn, { fg: this.fg, bg: this.bg });
+      screen.text(this.x + promptW, this.y, drawn, { fg: this.fg ?? T.TXT, bg: this.bg });
       this.cursorCell = { x: this.x + promptW + Math.min(inner, Math.max(0, cx - startCol)), y: this.y };
       return;
     }
@@ -672,9 +681,9 @@ export class Input extends Widget {
       const drawn = this.masked ? "•".repeat(graphemes(r.text).length) : r.text;
       if (ri === 0) {
         screen.text(this.x, y, this.prompt, { fg: T.ACCENT, bg: this.bg });
-        screen.text(this.x + strWidth(this.prompt), y, drawn, { fg: this.fg, bg: this.bg });
+        screen.text(this.x + strWidth(this.prompt), y, drawn, { fg: this.fg ?? T.TXT, bg: this.bg });
       } else {
-        screen.text(this.x + 1, y, drawn, { fg: this.fg, bg: this.bg });
+        screen.text(this.x + 1, y, drawn, { fg: this.fg ?? T.TXT, bg: this.bg });
       }
     }
     // drag-selection highlight: invert the selected columns per wrapped row
@@ -797,6 +806,8 @@ export class Input extends Widget {
     return true;
   }
   #copySelection() {
+    // Both the configurable copy binding and Ctrl+Shift+C reach this path.
+    if (this.masked) return true;
     if (this.selStart !== null && this.selEnd !== null && this.selEnd > this.selStart) {
       const text = this.#cps().slice(this.selStart, this.selEnd).join("");
       this.selStart = this.selEnd = null;
@@ -913,6 +924,9 @@ export class Input extends Widget {
         return true;
       }
       case "tab":
+        // Secret values may look like paths or mentions. Never send them to
+        // a Host file-reference lookup, even if the field has an app object.
+        if (this.masked) return true;
         if (this.cmdOpen && this.cmds.length) {
           // Tab completes the highlighted / command candidate
           const c = this.cmds[this.cmdIdx];
@@ -961,13 +975,14 @@ export class Input extends Widget {
         return true;
       case "enter":
         if (ev.shift && this.multi) { this.insert("\n"); return true; }  // Shift+Enter = newline
-        if (this.value.trim() === "" && !this.allowEmptyEnter) return false;
+        if (this.value.trim() === "" && !(typeof this.allowEmptyEnter === 'function' ? this.allowEmptyEnter() : this.allowEmptyEnter)) return false;
+        if (this.beforeEnter && !this.beforeEnter(this.value)) return true;
         const v = this.value;
         this.#touch();
         // A submitted draft is finished: undo history starts fresh (web parity).
         this.undoStack = [];
         this.redoStack = [];
-        this.history.push(v);
+        if (!this.masked && !this.manageHistory) this.history.push(v);
         this.histIdx = -1;
         this.value = "";
         this.cursor = 0;
@@ -990,6 +1005,7 @@ export class Popup extends Widget {
     this.btnIdx = 0;
     this.onAction = opts.onAction ?? null;
     this.fg = opts.fg;
+    this.rowBg = opts.rowBg;
     // opt-in vertical scrolling: content longer than the box scrolls with
     // PgUp/PgDn/up/down/wheel instead of being clipped away
     this.scrollable = opts.scrollable ?? false;
@@ -997,16 +1013,38 @@ export class Popup extends Widget {
   }
   contentRows() {
     // rows between the border and the buttons row
-    return this.h - 2 - (this.buttons.length ? 1 : 0);
+    return Math.max(0, this.h - 2 - (this.buttons.length ? 1 : 0));
   }
   maxScroll() {
     return Math.max(0, this.lines.length - this.contentRows());
   }
+  // Rendering and hit testing must agree even if a narrow modal cannot fit
+  // every full label. Preserve the active action if only one can be shown.
+  #buttonLayout() {
+    const width = this.w - 4;
+    if (!this.buttons.length || this.h < 3 || width <= 0) return [];
+    const total = this.buttons.reduce((n, b) => n + strWidth(b.label) + 3, -1);
+    const perButton = total <= width ? width : Math.floor((width + 1) / this.buttons.length) - 1;
+    const onlyActive = perButton < 4;
+    const buttons = [];
+    let x = this.x + 2;
+    for (let i = 0; i < this.buttons.length; i++) {
+      if (onlyActive && i !== this.btnIdx) continue;
+      const max = onlyActive ? width : perButton;
+      const label = truncate(` ${this.buttons[i].label} `, max);
+      buttons.push({ x, label, i });
+      x += strWidth(label) + 1;
+    }
+    return buttons;
+  }
   render(screen) {
+    if (this.w < 1 || this.h < 1) return;
     screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: T.BG2 });
-    screen.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: this.fg ?? 0x67b7ff, bg: T.BG2 }, this.title);
+    screen.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: this.fg ?? T.ACCENT, bg: T.BG2 }, this.title);
     let ly = this.y + 1;
-    const draw = (line) => {
+    const draw = (line, idx) => {
+      const bg = this.rowBg?.(idx, line);
+      if (bg != null) screen.hline(this.x + 1, this.x + this.w - 2, ly, ' ', { bg });
       if (Array.isArray(line)) {
         // styled line: array of segments
         let px = this.x + 2;
@@ -1014,46 +1052,27 @@ export class Popup extends Widget {
           if (typeof seg !== "object" || seg === null || typeof seg.t !== "string") continue;
           const tx = truncate(seg.t, this.x + this.w - 2 - px);
           if (tx) screen.text(px, ly, tx, {
-            fg: seg.fg, bg: seg.bg ?? T.BG2,
+            fg: seg.fg ?? T.TXT, bg: seg.bg,
             attrs: (seg.bold ? 1 : 0) | (seg.italic ? 4 : 0) | (seg.underline ? 8 : 0),
           });
           px += strWidth(tx);
         }
       } else {
-        screen.text(this.x + 2, ly, truncate(String(line), this.w - 4), { fg: T.TXT, bg: T.BG2 });
+        screen.text(this.x + 2, ly, truncate(String(line), this.w - 4), { fg: T.TXT });
       }
       ly++;
     };
-    if (this.scrollable) {
-      const avail = this.contentRows();
-      this.scrollY = Math.max(0, Math.min(this.scrollY, this.maxScroll()));
-      const start = this.scrollY;
-      for (let i = 0; i < avail; i++) {
-        const line = this.lines[start + i];
-        if (line === undefined) break;
-        draw(line);
-      }
-      if (this.maxScroll() > 0) {
-        // "↑N" / "↓N" overflow indicators on the border row
-        if (this.scrollY > 0) screen.text(this.x + this.w - 10, this.y, ` ↑ ${this.scrollY}/${this.lines.length}`, { fg: T.ACCENT, bg: T.BG2 });
-        if (this.scrollY < this.maxScroll()) screen.text(this.x + this.w - 12, this.y + this.h - 1, ` ↓ ${this.scrollY + this.contentRows()}/${this.lines.length}`, { fg: T.ACCENT, bg: T.BG2 });
-      }
-    } else {
-      for (const line of this.lines) draw(line);
+    const avail = this.contentRows();
+    const start = this.scrollable ? (this.scrollY = Math.max(0, Math.min(this.scrollY, this.maxScroll()))) : 0;
+    for (let i = start; i < Math.min(start + avail, this.lines.length); i++) draw(this.lines[i], i);
+    if (this.scrollable && this.maxScroll() > 0 && avail > 0) {
+      const hint = truncate(` ${start > 0 ? '↑' : ''}${start < this.maxScroll() ? '↓' : ''} ${start + avail}/${this.lines.length} `, this.w - 4);
+      screen.text(this.x + this.w - 2 - strWidth(hint), this.y + this.h - 1, hint, { fg: T.ACCENT, bg: T.BG2 });
     }
-    // buttons on last row
-    if (this.buttons.length) {
-      let bx = this.x + 2;
-      const by = this.y + this.h - 2;
-      this.buttons.forEach((b, i) => {
-        const label = ` ${b.label} `;
-        const sel = i === this.btnIdx;
-        screen.text(bx, by, label, {
-          fg: sel ? T.SELFG : T.TXT,
-          bg: sel ? T.ACCENT : T.MENUSEL,
-          attrs: 1,
-        });
-        bx += strWidth(label) + 1;
+    for (const { x, label, i } of this.#buttonLayout()) {
+      const sel = i === this.btnIdx;
+      screen.text(x, this.y + this.h - 2, label, {
+        fg: sel ? T.SELFG : T.TXT, bg: sel ? T.MENUSEL : T.PANEL, attrs: sel ? 1 : 0,
       });
     }
   }
@@ -1062,16 +1081,12 @@ export class Popup extends Widget {
       if (ev.kind === "wheel-up") { this.scrollY = Math.max(0, this.scrollY - 3); return true; }
       if (ev.kind === "wheel-down") { this.scrollY = Math.min(this.maxScroll(), this.scrollY + 3); return true; }
     }
-    if (ev.kind === "press" && ev.button === 0 && this.buttons.length) {
-      let bx = this.x + 2;
-      const by = this.y + this.h - 2;
-      for (let i = 0; i < this.buttons.length; i++) {
-        const label = ` ${this.buttons[i].label} `;
-        if (ev.y === by && ev.x >= bx && ev.x < bx + strWidth(label)) {
+    if (ev.kind === "press" && ev.button === 0 && ev.y === this.y + this.h - 2) {
+      for (const { x, label, i } of this.#buttonLayout()) {
+        if (ev.x >= x && ev.x < x + strWidth(label)) {
           this.onAction?.(this.buttons[i], i);
           return true;
         }
-        bx += strWidth(label) + 1;
       }
     }
     return false;
@@ -1082,7 +1097,7 @@ export class Popup extends Widget {
     const ch = ev.type === "text" ? String(ev.text ?? "").trim().toLowerCase()
       : (ev.name === "char" && !ev.ctrl && !ev.alt ? String(ev.key ?? "").toLowerCase() : "");
     if (ch.length !== 1) return false;
-    const idx = this.buttons.findIndex((b) => new RegExp(`\\(${ch}\\)`, "i").test(String(b?.label ?? "")));
+    const idx = this.buttons.findIndex(b => String(b?.label ?? '').toLowerCase().includes(`(${ch.toLowerCase()})`));
     if (idx < 0) return false;
     this.btnIdx = idx;
     this.onAction?.(this.buttons[idx], idx);
@@ -1113,24 +1128,25 @@ export class Menu extends Widget {
     super(opts);
     this.items = opts.items ?? [];  // { label, action, hint?, danger? }
     this.sel = 0;
+    this.scroll = 0;
     this.onAction = opts.onAction ?? null;
   }
   render(screen) {
     screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: T.MENUBG });
     screen.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: T.ACCENT, bg: T.MENUBG });
-    this.items.forEach((it, i) => {
-      const sel = i === this.sel;
-      screen.fillRect(this.x + 1, this.y + 1 + i, this.x + this.w - 2, this.y + 1 + i, " ", { bg: sel ? T.MENUSEL : T.MENUBG });
-      screen.text(this.x + 2, this.y + 1 + i, truncate(it.label, this.w - 4), {
-        fg: sel ? 0xffffff : it.danger ? T.ERR : T.TXT,
-        bg: sel ? T.MENUSEL : T.MENUBG,
+    const visible = Math.max(0, this.h - 2);
+    this.scroll = Math.max(0, Math.min(this.sel, this.items.length - visible, Math.max(this.scroll, this.sel - visible + 1)));
+    for (let i = this.scroll; i < Math.min(this.items.length, this.scroll + visible); i++) {
+      const it = this.items[i];
+      drawChoiceRow(screen, this.x + 1, this.y + 1 + i - this.scroll, this.w - 2, it.label, {
+        selected: i === this.sel, hint: it.hint, fg: it.danger ? T.ERR : T.TXT, bg: T.MENUBG,
       });
-      if (it.hint) screen.text(this.x + this.w - 2 - strWidth(it.hint), this.y + 1 + i, it.hint, { fg: T.DIM, bg: sel ? T.MENUSEL : T.MENUBG });
-    });
+    }
   }
   onMouse(ev) {
     if (ev.kind === "press" && ev.button === 0) {
-      const idx = ev.y - this.y - 1;
+      if (ev.y <= this.y || ev.y >= this.y + this.h - 1) return true;
+      const idx = this.scroll + ev.y - this.y - 1;
       if (idx >= 0 && idx < this.items.length) { this.onAction?.(this.items[idx], idx); return true; }
       return true; // swallow clicks inside menu
     }

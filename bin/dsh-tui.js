@@ -1,16 +1,16 @@
 #!/usr/bin/env node
-// dsh-tui — keyboard-first terminal client for DeepSeek Harness.
+// dsh-neotui — keyboard-first terminal client for DeepSeek Harness.
 // Usage:
-//   dsh-tui                        interactive mode (needs a real terminal)
-//   dsh-tui --base http://host:port
-//   dsh-tui --base http://host:port --token <launch-token>   (0.1.5 hosts fence /api)
-//   dsh-tui --launcher-anime       opt-in white fade-in boot animation
-//   dsh-tui --script <file>        scripted mode: feed events from a file, dump frames
-//   dsh-tui --plain                with --script: dump plain text frames (no ANSI)
+//   dsh-neotui                      interactive mode (needs a real terminal)
+//   dsh-neotui --attach 3080        reads DSH_TUI_TOKEN for authentication
+//   dsh-neotui --launcher-anime     opt-in white fade-in boot animation
+//   dsh-neotui --script <file>      feed events to a live Host and dump frames
+//   dsh-neotui --plain              with --script: dump plain text frames (no ANSI)
 import { Term, detectKitty } from "../src/term.js";
 import { Screen } from "../src/screen.js";
 import { Api } from "../src/api.js";
-import { App } from "../src/views.js";
+import { App, TUI_VERSION } from "../src/views.js";
+import { privacySettings } from "../src/config.js";
 import { readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
@@ -20,26 +20,45 @@ const opt = (name, dflt) => {
 };
 const has = (name) => args.includes(name);
 
-const base = opt("--base", opt("--attach", process.env.DSH_URL || process.env.DSH_WEB_URL || "http://127.0.0.1:3080"));
-// A 0.1.5 host fences /api behind a launch token: --token / DSH_TUI_TOKEN, or
-// a `?token=` in the base URL, is exchanged for the browser-session cookie.
-const token = opt("--token", process.env.DSH_TUI_TOKEN || undefined);
-const log = (...a) => console.error("[dsh-tui]", ...a);
+const endpoint = opt("--base", opt("--attach", process.env.DSH_URL || process.env.DSH_WEB_URL || "http://127.0.0.1:3080"));
+const base = /^\d+$/.test(endpoint) ? `http://127.0.0.1:${endpoint}` : endpoint;
+// Api resolves an explicit flag, a launch URL, then DSH_TUI_TOKEN, in that order.
+const token = opt("--token");
+const report = (...a) => console.error("[dsh-tui]", ...a);
 let activeTerm = null;
 
 async function main() {
+  if (has("--version") || has("-v")) { console.log(TUI_VERSION); return; }
+  if (has("--help") || has("-h")) {
+    console.log(`dsh-neotui ${TUI_VERSION} · DeepSeek Harness 终端客户端
+用法: dsh-neotui [--base URL | --attach URL或端口] [--session ID] [--cwd Host路径]
+  --token TOKEN       可改用 DSH_TUI_TOKEN，避免令牌出现在命令历史
+  --local-workspace  确认 Host 工作区与本机相同，允许本机 Git 和编辑器
+  --incognito        本次运行不保存本地输入历史和草稿
+  --launcher-anime   开启启动动画
+  --script FILE [--plain]   脚本化终端输入
+  -v, --version      显示版本`);
+    return;
+  }
+  if (has("--incognito")) process.env.DSH_TUI_INCOGNITO = "1";
   const script = opt("--script", null);
   if (script) {
     await runScripted(script);
     return;
   }
   // ---- interactive ----
+  if (!process.stdin.isTTY && process.env.DSH_TUI_NO_TTY !== '1') throw new Error('需要交互式终端，或使用 --script FILE');
   // The boot animation is opt-in meme fuel: --launcher-anime enables it
   // (DSH_TUI_LAUNCHER_ANIME=1 works too); it stays OFF by default.
   const launcherAnime = has("--launcher-anime") || process.env.DSH_TUI_LAUNCHER_ANIME === "1";
+  // stderr normally shares the alternate screen with stdout. Even one log
+  // newline scrolls the terminal without updating the renderer's frame cache.
+  const log = process.env.DSH_TUI_DEBUG === '1' && !process.stderr.isTTY
+    ? (...args) => { if (!privacySettings().incognito) report(...args); }
+    : undefined;
   const screen = new Screen(process.stdout.columns || 80, process.stdout.rows || 24);
   const api = new Api({ base, token, log, onFrame: () => {}, onHostFrame: () => {} });
-  const app = new App({ screen, term: null, api, log, launcherAnime });
+  const app = new App({ screen, term: null, api, log, launcherAnime, localHost: has("--local-workspace") });
   api.onDegrade = (kind, message) => app.toast(message);
   const term = new Term({
     output: process.stdout,
@@ -54,7 +73,7 @@ async function main() {
   term.start();
   process.on("SIGINT", () => app.stop());
   process.on("SIGTERM", () => app.stop());
-  await app.init();
+  await app.init({ resume: opt("--session"), cwd: opt("--cwd") });
   app.redraw();
   app.run();
 }
@@ -67,18 +86,19 @@ class FakeOutput {
 }
 
 async function runScripted(scriptFile) {
+  const log = report;
   const plain = has("--plain");
   const out = new FakeOutput();
   const screen = new Screen(100, 30);
   const api = new Api({ base, token, log, onFrame: () => {}, onHostFrame: () => {} });
-  const app = new App({ screen, term: { output: out, write: (s) => out.write(s) }, api, log });
+  const app = new App({ screen, term: { output: out, write: (s) => out.write(s) }, api, log, localHost: has("--local-workspace") });
   api.onDegrade = (kind, message) => app.toast(message);
   const events = readFileSync(scriptFile, "utf8")
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("#"));
 
-  await app.init();
+  await app.init({ resume: opt("--session"), cwd: opt("--cwd") });
   app.renderFrame();
   dump(app, plain);
 
@@ -140,7 +160,7 @@ function dump(app, plain) {
 }
 
 main().catch((e) => {
-  log("fatal:", e);
   try { activeTerm?.stop(); } catch {}
+  report("fatal:", e);
   process.exit(1);
 });

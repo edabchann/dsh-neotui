@@ -1,9 +1,8 @@
-// Wire-contract tests for the dual-protocol client: the legacy (<= 0.1.2)
-// dotted surface and the dsh 0.1.5 namespace/args surface, plus the translation
-// table and the protocol detector that chooses between them.
+// Wire-contract tests for legacy dotted RPC, 0.1.5 namespace/args and 0.3
+// operator connections, including the detector that chooses between them.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Api, ApiError, METHODS_015, PROTOCOL_015, PROTOCOL_LEGACY, REMOTE_EVENTS_015, expandCompactAssistantStream, translateControlItem, translateRemoteItem } from "../src/api.js";
+import { Api, ApiError, METHODS_015, PROTOCOL_015, PROTOCOL_030, PROTOCOL_LEGACY, REMOTE_EVENTS_015, expandCompactAssistantStream, translateControlItem, translateRemoteItem } from "../src/api.js";
 
 /** Capture every unary POST and answer from a scripted result map. */
 function harness({ protocol = PROTOCOL_015, result = () => ({ ok: true }) } = {}) {
@@ -201,6 +200,8 @@ test("0.1.5 result reshaping reproduces the legacy values", async () => {
   const host = await api.call("host.describe");
   assert.equal(host.provider, "p");
   assert.equal(host.model, "m");
+  assert.equal(host.protocol, api.protocol);
+  assert.equal(host.version, undefined, 'the adapter protocol is not the Host release');
 });
 
 test("0.1.5 commands/execute retries with the 0.1.2 images field", async () => {
@@ -264,6 +265,37 @@ test("session.history beforeSeq pages backwards using the caller's cut", async (
   assert.deepEqual(history, { events: [], hasMore: false });
 });
 
+test('cache snapshot uses the exact inclusive session cut and aborts without opening a follower', async () => {
+  const { calls, fetchImpl } = harness({ result: () => ({ ok: true, value: { records: [{ event: { seq: 20 } }] } }) });
+  const api = new Api({ protocol: PROTOCOL_030, fetchImpl, webSocket: null });
+  const request = { sessionId: 's1', throughSeq: 20, maxMessages: 80 };
+  const history = await api.call('session.history', request);
+  assert.deepEqual(args(calls[0]), { request: { address: { kind: 'session', sessionId: 's1' }, throughSeq: 20, maxMessages: 80 } });
+  assert.equal(history.events.at(-1).event.seq, 20);
+  const controller = new AbortController();
+  let started;
+  const pending = new Promise(resolve => { started = resolve; });
+  api.fetchImpl = (_url, { signal }) => new Promise((_, reject) => {
+    started(signal);
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  const result = api.call('session.history', { sessionId: 's1', beforeSeq: 8 }, { signal: controller.signal });
+  const signal = await pending;
+  controller.abort();
+  await assert.rejects(result);
+  assert.equal(signal.aborted, true);
+  api.close();
+});
+
+test('a rejected diagnostics page cannot silently end the scan', async () => {
+  const { fetchImpl } = harness({ result: () => ({ status: 400 }) });
+  const api = new Api({ protocol: PROTOCOL_015, fetchImpl, webSocket: null });
+  const page = { sessionId: 's1', beforeSeq: 12 };
+  await assert.rejects(api.call('session.history', page, { signal: new AbortController().signal }), { status: 400 });
+  assert.deepEqual(await api.call('session.history', page), { events: [], hasMore: false });
+  api.close();
+});
+
 test("session.history without a cursor opens the session/follow stream", async () => {
   const { FakeSocket } = streamHarness((message) => (message.type === "open"
     ? { type: "item", streamId: message.streamId, value: { type: "snapshot", cursor: 4, records: [{ type: "event", event: { type: "user/message", seq: 1 } }], hasMore: true } }
@@ -310,12 +342,36 @@ test("protocol detection picks 0.1.5 when the slash endpoint answers", async () 
   const { calls, fetchImpl } = harness({ result: () => ({ ok: true, value: { items: [] } }) });
   const api = new Api({ fetchImpl, webSocket: null });
   assert.equal(await api.detectProtocol(), PROTOCOL_015);
-  assert.equal(calls.length, 1, "only the modern probe runs");
+  assert.deepEqual(calls.map(wire), ["session/list", "models/catalog"]);
   assert.equal(calls[0].url, "http://127.0.0.1:3080/api/session/list");
   assert.deepEqual(args(calls[0]), { _request: {} });
   // cached: a second call does not re-probe
   await api.call("session.list");
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
+});
+
+test("0.3 selects the new catalog and targets child sessions directly", async () => {
+  const { calls, fetchImpl } = harness({ result: call => ({ ok: true, value: ({
+    "session/list": { items: [{ sessionId: "s", projections: { values: { agentPreset: "standard", modelSelection: { next: { provider: "p", model: "m" } } } } }] },
+    "models/catalog": { groups: [], default: { provider: "p", model: "default" } },
+    "session/projections": { kind: "sequenced", values: { subagentCatalog: [{ id: "c", mode: "continuable" }] } },
+  })[wire(call)] }) });
+  const api = new Api({ fetchImpl });
+  assert.equal((await api.call("host.describe")).model, "default");
+  assert.equal(api.protocol, PROTOCOL_030);
+  assert.equal(calls.filter(c => wire(c) === "models/catalog").length, 1);
+  assert.equal((await api.call("session.list")).items[0].agentPreset, "standard");
+  assert.equal((await api.call("session.models", { sessionId: "s" })).current.model, "m");
+  const address = { parentSessionId: "s", childSessionId: "c", mode: "continuable" };
+  const children = await api.call("subagent.list", address);
+  assert.equal(children.entries[0].id, "c");
+  assert.deepEqual(args(calls.at(-1)), { request: { sessionId: "s" } });
+  await api.call("subagent.prompt", { ...address, content: [], requestId: "id" });
+  assert.deepEqual(args(calls.at(-1)), { request: { childSessionId: "c", requestId: "id", content: [], delivery: "queue" } });
+  await api.call("subagent.interrupt", address);
+  assert.equal(wire(calls.at(-1)), "subagents/interruptByUser");
+  assert.deepEqual(args(calls.at(-1)), { childSessionId: "c" });
+  assert.ok(!calls.some(c => wire(c) === "session/modelCatalog"));
 });
 
 test("protocol detection falls back to legacy on 404 and never wraps args", async () => {
@@ -358,6 +414,29 @@ test("DSH_TUI_PROTOCOL / constructor override skips detection entirely", async (
 // --------------------------------------------------------------------------
 // auth + degradation
 // --------------------------------------------------------------------------
+
+test("auto mode falls back to browser auth for a Host without /connect", async () => {
+  const { calls, fetchImpl } = harness();
+  const api = new Api({ fetchImpl: (url, init) => {
+    if (url.includes("/connect?")) return new Response(null, { status: 404 });
+    return fetchImpl(url, init);
+  } });
+  api.setBase("http://localhost:3033/?token=from-url");
+  await api.call("session.list");
+  assert.equal(api.protocol, PROTOCOL_015);
+  assert.equal(api.base, "http://localhost:3033");
+  assert.equal(calls[0].url, "http://localhost:3033/?token=from-url");
+  assert.equal(calls[1].headers.cookie, "dsh-auth-x=abc");
+});
+
+test("operator redirects cannot send a Host cookie to another origin", async () => {
+  const api = new Api({ token: "sample", fetchImpl: async () => new Response(null, {
+    status: 302, headers: { location: "https://elsewhere.invalid/api/remote.mux", "set-cookie": "peer=test" },
+  }) });
+  assert.equal(await api.ensureAuth(), null);
+  assert.equal(api.operatorMux, null);
+  assert.equal(api.authFailed, true);
+});
 
 test("a launch token is exchanged for the browser-session cookie", async () => {
   const { calls, fetchImpl } = harness({ result: () => ({ ok: true, value: { items: [] } }) });
@@ -511,6 +590,46 @@ async function muxClient(harness = muxHarness()) {
   await new Promise((resolve) => setTimeout(resolve, 5));
   return { api, frames, hostFrames, notices, posts, harness, socket: harness.FakeSocket.instances.at(-1) };
 }
+
+test("0.3 shares one operator mux for history, jobs and queue, and renews it after disconnect", async t => {
+  const { FakeSocket } = muxHarness();
+  const frames = [], connects = [];
+  const api = new Api({ protocol: PROTOCOL_030, token: "a b", webSocket: FakeSocket,
+    onFrame: frame => frames.push(frame),
+    fetchImpl: async (url, init) => {
+      connects.push([url, init.redirect]);
+      return new Response(null, { status: 302, headers: { location: "/api/remote.mux", "set-cookie": `peer=${connects.length}; HttpOnly` } });
+    },
+  });
+  t.after(() => api.close());
+  const snapshot = api.call("workspace.list");
+  api.connectMux();
+  api.followSession("s");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(connects, [["http://127.0.0.1:3080/connect?token=a%20b&interactions=answer", "manual"]]);
+  assert.equal(FakeSocket.instances.length, 1);
+  const socket = FakeSocket.instances[0];
+  assert.equal(socket.options.headers.cookie, "peer=1");
+  socket.item(socket.streamOf("workspace/follow"), { type: "baseline", value: { items: [] } });
+  await snapshot;
+  assert.equal(socket.sent.find(m => m.endpoint === "session/follow").payload.args.request.activate, true);
+  socket.item(socket.streamOf("job/list"), { type: "rows", jobs: [{ id: "j" }] });
+  socket.item(socket.streamOf("session/observeState"), { queue: [{ id: "q" }], running: true });
+  socket.item(socket.streamOf("session/control"), { type: "projection", sessionId: "s", seq: 5, changes: [{ key: "title", val: "new" }, { key: "goal", val: null }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(frames.map(f => f.type), ["session/jobs", "session/queue", "session/projection", "session/title", "session/projection"]);
+  assert.equal(frames[2].value, "new");
+  assert.equal(frames[4].value, null);
+  api.followSession("other");
+  for (const name of ["session/observeState", "job/list", "session/follow", "workspace/follow"]) {
+    assert.ok(socket.sent.some(m => m.type === "cancel" && m.streamId === socket.streamOf(name)), name);
+  }
+  api.refreshMux();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(FakeSocket.instances.length, 2);
+  assert.equal(FakeSocket.instances[1].options.headers.cookie, "peer=2");
+  assert.equal(FakeSocket.instances[1].sent.filter(m => m.endpoint === "job/list").length, 1);
+});
 
 test("0.1.5 mux subscribes $events + session/control with an empty args object", async () => {
   const { api, socket, harness } = await muxClient();

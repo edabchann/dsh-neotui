@@ -1,5 +1,4 @@
-// host-files.js — every file the TUI shows comes from the HOST, not from this
-// process's disk.
+// Host-owned paths and explicitly selected Local paths are distinct sources.
 //
 // The TUI normally ATTACHES to a dsh host that may own a different filesystem
 // view than the terminal it is drawn in: the session's workspace root, the
@@ -21,6 +20,8 @@
 //   workspaceFiles/changes   stream: {kind:"ready"} then
 //                            {kind:"change", change:{absolutePath,version}|{absolutePath,absent:true}}
 //
+// 0.3 uses readBytes { options: { range? } } with native multipart data,
+// path-scoped changes subscriptions and a streamed uploadFileBinary POST.
 // `workspaceFileScopeId` is the Session identity the Host resolves its
 // workspace root from; `fileReferences/list` addresses the same Session as
 // `agentId`. Both name the session that OWNS the path (for an absolute path the
@@ -32,15 +33,20 @@
 //  1. the Host is authoritative: when it answers `workspace-file/not-found` the
 //     entry does not exist — the caller must not fall back to a local read and
 //     show a same-named local file instead;
-//  2. local fallback happens only when the host surface is unusable (legacy
-//     host, unclaimed namespace, transport failure) or when a call site asks
-//     for a genuinely local path (the $EDITOR draft, the tui config);
-//  3. every read/list is cached asynchronously with in-flight de-duplication,
+//  2. a Host failure never authorizes a Local read; local bytes are available
+//     only by explicit selection or via a legacy, local picker;
+//  3. text, metadata and listings are cached with in-flight de-duplication,
 //     so rendering, completion and key repeat never re-hit the Host per frame
 //     or per keystroke.
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, posix } from "node:path";
+import { watchDirectories } from "./files/watch.js";
+import {
+  checkSize, collect, openSource, streamUpload, transferFailure,
+  MAX_READ_BYTES, MAX_UPLOAD_BYTES, MAX_ENCODED_BYTES,
+} from "./files/transfer.js";
+export { MAX_READ_BYTES, MAX_UPLOAD_BYTES, MAX_ENCODED_BYTES };
 
 /** How long a cached listing/stat/text stays fresh (ms). */
 export const DEFAULT_TTL = 2500;
@@ -75,7 +81,7 @@ const TRANSIENT = new Set(["transport", "protocol", "http"]);
 export function listingRow(dir, entry) {
   if (!isObject(entry)) return null;
   const name = str(entry.name);
-  if (!name) return null;
+  if (!name || name === "." || name === ".." || /[\/\0]/.test(name)) return null;
   const absolute = isAbsolute(dir) ? dir : null;
   const kind = str(entry.type);
   const dirFlag = kind === "directory" || entry.isDirectory === true;
@@ -194,7 +200,8 @@ export class HostFiles {
       const owner = this.scopeForPath(path);
       if (owner !== null) return owner;
     }
-    if (typeof this.app?.currentSession === "string" && this.app.currentSession) return this.app.currentSession;
+    const active = typeof this.app.currentSession === "function" ? this.app.currentSession() : this.app.currentSession;
+    if (typeof active === "string" && active) return active;
     const fromChat = this.app?.chat?.sessionId;
     return typeof fromChat === "string" && fromChat ? fromChat : null;
   }
@@ -202,13 +209,17 @@ export class HostFiles {
   /** The session whose workspace cwd is the LONGEST ancestor of `path`. */
   scopeForPath(path) {
     if (typeof path !== "string" || !path.startsWith("/")) return null;
+    const active = this.scope();
+    path = posix.normalize(path);
     let best = null;
     for (const session of this.app?.sessions ?? []) {
-      const cwd = typeof session?.cwd === "string" ? session.cwd : null;
-      if (!cwd || typeof session?.sessionId !== "string") continue;
+      if (typeof session?.cwd !== "string" || !session.cwd.startsWith("/") || !session.sessionId) continue;
+      const cwd = posix.normalize(session.cwd).replace(/\/+$/, "") || "/";
       const base = cwd.endsWith("/") ? cwd : `${cwd}/`;
       if (path !== cwd && !path.startsWith(base)) continue;
-      if (best === null || cwd.length > best.cwd.length) best = { sessionId: session.sessionId, cwd };
+      if (best === null || cwd.length > best.cwd.length || (cwd === best.cwd && session.sessionId === active)) {
+        best = { sessionId: session.sessionId, cwd };
+      }
     }
     return best?.sessionId ?? null;
   }
@@ -226,19 +237,23 @@ export class HostFiles {
   }
 
   /** One modern wire call through whatever surface the client exposes. */
-  async #call(wire, args) {
+  async #call(wire, args, signal) {
     const api = this.app?.api;
     if (!api) return { ok: false, error: { code: "no-api", message: "no wire client" } };
     try {
-      let value;
-      if (typeof api.callModern === "function") value = await api.callModern(wire, args);
-      else if (typeof api.rpcCall === "function") value = await api.rpcCall(wire, args);
-      else if (typeof api.call === "function") value = await api.call(wire, args);
-      else return { ok: false, error: { code: "no-api", message: "no modern call surface" } };
+      signal?.throwIfAborted();
+      const call = api.callModern ?? api.rpcCall ?? api.call;
+      if (!call) return { ok: false, error: { code: "no-api", message: "no modern call surface" } };
+      const value = await call.call(api, wire, args, { signal });
+      signal?.throwIfAborted();
       return { ok: true, value };
     } catch (error) {
+      if (signal?.aborted) return transferFailure(error, signal);
       const code = String(error?.code ?? "");
-      if (UNUSABLE.has(code) || error?.status === 404) {
+      // 0.3 also reports lookup-not-found for one cold or missing Session,
+      // not necessarily for a missing namespace. Do not poison other scopes.
+      const missingScope = api.current && code === "gateway/lookup-not-found";
+      if (!missingScope && wire.startsWith("workspaceFiles/") && (UNUSABLE.has(code) || error?.status === 404)) {
         // The namespace/descriptor itself is missing: stop offering the host
         // path so every caller falls back deliberately (once, not per frame).
         this.unusable = code || "http 404";
@@ -279,22 +294,22 @@ export class HostFiles {
   }
 
   #fresh(entry) {
-    return entry !== undefined && entry !== null && this.now() - entry.at < this.ttl;
+    return entry != null && !entry.promise && (entry.rows ?? entry.value) != null && this.now() - entry.at < this.ttl;
   }
 
   // ---- sync cache probes (render / key handlers stay synchronous) ---------
   /** Cached rows for `dir`, or null when nothing is cached yet. */
   peekList(dir, sessionId) {
-    const entry = this.lists.get(this.#key(dir, sessionId));
+    const entry = this.lists.get(this.#key(dir, this.scope(sessionId, dir)));
     return entry?.rows ?? null;
   }
   /** Cached stat for `path`, or null. */
   peekStat(path, sessionId) {
-    return this.stats.get(this.#key(path, sessionId))?.value ?? null;
+    return this.stats.get(this.#key(path, this.scope(sessionId, path)))?.value ?? null;
   }
   /** Cached text page for `path`, or null. */
   peekText(path, sessionId) {
-    return this.texts.get(this.#key(path, sessionId))?.value ?? null;
+    return this.texts.get(this.#key([path, 1, 400].join("\u0001"), this.scope(sessionId, path)))?.value ?? null;
   }
   /** Cached completion candidates for `query`, or null. */
   peekRefs(query, sessionId) {
@@ -303,10 +318,11 @@ export class HostFiles {
 
   /** Drop every cached fact about one path (and its directory listing). */
   invalidate(path, sessionId) {
-    const id = this.scope(sessionId);
+    const id = this.scope(sessionId, path);
     if (typeof path !== "string" || path === "") return;
     this.stats.delete(this.#key(path, id));
-    this.texts.delete(this.#key(path, id));
+    const prefix = this.#key(`${path}\u0001`, id);
+    for (const key of this.texts.keys()) if (key.startsWith(prefix)) this.texts.delete(key);
     this.lists.delete(this.#key(path, id));
     const dir = path.replace(/\/[^/]*$/, "") || "/";
     this.lists.delete(this.#key(dir, id));
@@ -326,13 +342,8 @@ export class HostFiles {
     if (entry?.promise) return entry.promise;
     const promise = this.#call("workspaceFiles/list", { workspaceFileScopeId: id, path: dir })
       .then((result) => {
-        if (!result.ok) {
-          this.lists.set(key, { rows: null, at: this.now() });
-          return { ok: false, missing: result.missing === true, error: result.error };
-        }
-        const rows = listingRows(dir, result.value);
-        this.lists.set(key, { rows, at: this.now() });
-        return { ok: true, value: rows };
+        if (!result.ok) return result;
+        return { ok: true, value: listingRows(dir, result.value) };
       })
       .catch((error) => ({ ok: false, error }));
     this.lists.set(key, { rows: entry?.rows ?? null, at: 0, promise });
@@ -361,7 +372,7 @@ export class HostFiles {
     if (entry?.promise) return entry.promise;
     const promise = this.#call("workspaceFiles/stat", { workspaceFileScopeId: id, path })
       .then((result) => {
-        if (!result.ok) return { ok: false, missing: result.missing === true, error: result.error };
+        if (!result.ok) return result;
         return { ok: true, value: isObject(result.value) ? result.value : null };
       })
       .catch((error) => ({ ok: false, error }));
@@ -411,25 +422,70 @@ export class HostFiles {
   }
 
   /** One base64 byte window (0-based offset); `value.data` is a Buffer. */
-  async readBytes(path, { sessionId, offset = 0, length } = {}) {
+  async readBytes(path, { sessionId, offset = 0, length, signal } = {}) {
     const id = this.scope(sessionId, path);
     if (!this.usable || !id) return { ok: false, error: { code: "unavailable" } };
     const range = { offset: Number.isFinite(offset) && offset >= 0 ? Math.floor(offset) : 0 };
     if (Number.isFinite(length) && length > 0) range.length = Math.floor(length);
-    const result = await this.#call("workspaceFiles/readBytes", { workspaceFileScopeId: id, path, range });
-    if (!result.ok) return { ok: false, missing: result.missing === true, error: result.error };
-    const value = isObject(result.value) ? result.value : {};
-    return { ok: true, value: { ...value, data: Buffer.from(str(value.data), "base64") } };
+    return this.#bytes(id, path, range, signal);
   }
 
-  /** The complete file as bytes (Host cap applies; oversized fails, never truncates). */
-  async readAll(path, { sessionId } = {}) {
-    const id = this.scope(sessionId, path);
-    if (!this.usable || !id) return { ok: false, error: { code: "unavailable" } };
-    const result = await this.#call("workspaceFiles/readAll", { workspaceFileScopeId: id, path });
+  async #bytes(id, path, range, signal, limit) {
+    const current = this.app.api.current;
+    const method = current || range ? "workspaceFiles/readBytes" : "workspaceFiles/readAll";
+    const args = { workspaceFileScopeId: id, path };
+    if (current) args.options = range ? { range } : {};
+    else if (range) args.range = range;
+    const result = await this.#call(method, args, signal);
     if (!result.ok) return { ok: false, missing: result.missing === true, error: result.error };
     const value = isObject(result.value) ? result.value : {};
-    return { ok: true, value: { ...value, data: Buffer.from(str(value.data), "base64") } };
+    if (!(value.data instanceof Uint8Array) && typeof value.data !== "string") {
+      return { ok: false, error: { code: "protocol", message: "missing file bytes" } };
+    }
+    if (limit !== undefined) {
+      checkSize(value.bytes, limit);
+      checkSize(Buffer.byteLength(value.data, "base64"), limit);
+    }
+    return { ok: true, value: { ...value, data: Buffer.isBuffer(value.data) ? value.data : Buffer.from(value.data, "base64") } };
+  }
+
+  #source(path, sessionId, local, signal, onProgress, limit) {
+    return openSource({ path, local, signal, onProgress, limit,
+      metadata: signal => this.#call("workspaceFiles/stat", { workspaceFileScopeId: sessionId, path }, signal),
+      read: options => this.readBytes(path, { ...options, sessionId }),
+    });
+  }
+
+  /** Complete-file callers can opt into bounded, cancellable windows. Without
+   * options the native complete-file call retains the Host's own lower cap. */
+  async readAll(path, { sessionId, source, signal, onProgress, maxBytes } = {}) {
+    const id = this.scope(sessionId, path);
+    const local = source === "local";
+    if (!local && (!this.usable || !id)) {
+      return { ok: false, error: { code: "unavailable", message: "文件来源不可用" } };
+    }
+    const limit = Number.isSafeInteger(maxBytes) ? Math.min(maxBytes, MAX_READ_BYTES) : MAX_READ_BYTES;
+    try {
+      signal?.throwIfAborted();
+      if (!local && (!this.app.api.current || (!signal && !onProgress && maxBytes === undefined))) {
+        // 0.1.5 deployments may only implement the capped readAll endpoint.
+        onProgress?.({ phase: "reading", loaded: 0, total: null });
+        const result = await this.#bytes(id, path, undefined, signal, limit);
+        if (result.ok) {
+          const loaded = result.value.data.length;
+          if (result.value.eof === false || (result.value.bytes != null && result.value.bytes !== loaded)) {
+            return { ok: false, error: { code: "protocol", message: "Host 文件读取不完整" } };
+          }
+          onProgress?.({ phase: "done", loaded, total: loaded });
+          signal?.throwIfAborted();
+        }
+        return result;
+      }
+      const input = await this.#source(path, id, local, signal, onProgress, limit);
+      const value = await collect(input);
+      input.report("done", value.bytes);
+      return { ok: true, value };
+    } catch (error) { return transferFailure(error, signal); }
   }
 
   /** True when the Host reports `path` as a directory (stat refuses those). */
@@ -438,37 +494,45 @@ export class HostFiles {
     return result.ok !== true && result.directory === true;
   }
 
-  /**
-   * Store one file on the Host and stage it as a Session attachment.
-   * Contract (probed live): `fileUploads/upload {agentId,
-   * request:{data(base64), name?}}` -> `{receiptId, file:{attachmentId,name,bytes}}`.
-   * The receipt is what a later `session/prompt` references as a
-   * `{type:"file", receiptId}` content part, so ANY file (not just images)
-   * becomes a real Host-side attachment.
-   */
-  async uploadAttachment(path, name, { sessionId } = {}) {
-    const id = this.scope(sessionId, path);
-    if (!this.usable || !id) return { ok: false, error: { code: "unavailable" } };
-    const bytes = await this.readAll(path, { sessionId: id });
-    if (!bytes.ok) return { ok: false, missing: bytes.missing === true, error: bytes.error };
-    const request = { data: bytes.value.data.toString("base64") };
-    if (typeof name === "string" && name !== "") request.name = name;
-    const result = await this.#call("fileUploads/upload", { agentId: id, request });
-    if (!result.ok) return { ok: false, missing: result.missing === true, error: result.error };
-    const value = isObject(result.value) ? result.value : {};
-    const file = isObject(value.file) ? value.file : {};
-    if (typeof value.receiptId !== "string" || value.receiptId === "") {
-      return { ok: false, error: { code: "protocol", message: "upload returned no receiptId" } };
+  /** Stage a one-shot receipt on the receiving Session, independently of the
+   * Session whose workspace is read. Retry by calling again, never replay a POST. */
+  async uploadAttachment(path, name, { sessionId, sourceSessionId, source, signal, onProgress, maxBytes } = {}) {
+    const target = this.scope(sessionId);
+    const owner = sourceSessionId || this.scopeForPath(path) || target;
+    const local = source === "local";
+    const api = this.app.api;
+    if (!target || !api?.modern || (!local && !this.usable)) {
+      return { ok: false, error: { code: "unavailable", message: "Host 上传或文件来源不可用" } };
     }
-    return {
-      ok: true,
-      value: {
-        receiptId: value.receiptId,
-        attachmentId: str(file.attachmentId),
-        name: str(file.name) || str(name),
-        bytes: Number.isFinite(file.bytes) ? Number(file.bytes) : bytes.value.data.length,
-      },
-    };
+    const streaming = api.current && typeof api.request === "function";
+    const cap = streaming ? MAX_UPLOAD_BYTES : MAX_ENCODED_BYTES;
+    const limit = Number.isSafeInteger(maxBytes) ? Math.min(cap, maxBytes) : cap;
+    try {
+      signal?.throwIfAborted();
+      let value, loaded;
+      if (streaming) {
+        const input = await this.#source(path, owner, local, signal, onProgress, limit);
+        ({ value, loaded } = await streamUpload(api, input, { sessionId: target, name, signal }));
+      } else {
+        const bytes = await this.readAll(path, { sessionId: owner, source, signal, maxBytes: limit,
+          onProgress: progress => onProgress?.({ ...progress, phase: "reading" }) });
+        if (!bytes.ok) return bytes;
+        loaded = bytes.value.data.length;
+        checkSize(loaded, limit);
+        onProgress?.({ phase: "uploading", loaded: 0, total: loaded });
+        const request = { data: bytes.value.data.toString("base64") };
+        if (str(name)) request.name = name;
+        const result = await this.#call("fileUploads/upload", { agentId: target, request }, signal);
+        if (!result.ok) return result;
+        value = result.value;
+      }
+      signal?.throwIfAborted();
+      if (!str(value?.receiptId)) return { ok: false, error: { code: "protocol", message: "upload returned no receiptId" } };
+      const file = value.file ?? {};
+      onProgress?.({ phase: "done", loaded, total: loaded });
+      return { ok: true, value: { receiptId: value.receiptId, attachmentId: str(file.attachmentId),
+        name: str(file.name) || str(name), bytes: Number.isFinite(file.bytes) ? file.bytes : loaded } };
+    } catch (error) { return transferFailure(error, signal); }
   }
 
   /**
@@ -540,6 +604,21 @@ export class HostFiles {
     if (typeof api?.subscribeRemote !== "function") {
       onUnavailable?.("no stream carrier");
       return { close() {}, streamId: null };
+    }
+    if (api.current) {
+      const args = path => ({ workspaceFileScopeId: id, path });
+      return watchDirectories({
+        root: this.cwdOf(id) ?? ".", onFrame, onError, onUnavailable,
+        invalidate: path => this.invalidate(path, id),
+        subscribe: (path, handlers) => api.subscribeRemote("workspaceFiles/changes", args(path), handlers),
+        stat: (path, signal) => this.#call("workspaceFiles/stat", args(path), signal),
+        list: async (path, signal) => {
+          const result = await this.#call("workspaceFiles/list", args(path), signal);
+          if (!result.ok) return result;
+          if (!Array.isArray(result.value?.entries)) return { ok: false, error: { code: "protocol", message: "invalid listing" } };
+          return { ok: true, rows: listingRows(path, result.value), truncated: !!result.value.truncated };
+        },
+      });
     }
     const sub = api.subscribeRemote("workspaceFiles/changes", { workspaceFileScopeId: id }, {
       onItem: (value) => { try { onFrame?.(value); } catch (error) { this.app?.log?.(`[files] change frame handler threw: ${error?.message ?? error}`); } },

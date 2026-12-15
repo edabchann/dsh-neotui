@@ -1,0 +1,44 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.x", "24.22.3", "26.x"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
+      - name: Pack both packages and install the standalone CLI offline
+        if: matrix.node == '22.x'
+        run: npm run test:install -- --client-only
+      - name: Pack and install both packages in clean directories
+        if: matrix.node != '22.x'
+        run: npm run test:install
+      - name: Exercise a private DSH Host in a real PTY
+        if: matrix.node == '26.x'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/host" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.2
+          DSH_TUI_TEST_CLI="$RUNNER_TEMP/host/node_modules/.bin/dsh" npm run test:pty
+      - name: Compare standalone attach to both generations
+        if: matrix.node == '26.x'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/previous" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
+          python3 test/compat-previous.py --previous-cli "$RUNNER_TEMP/previous/node_modules/@deepseek-ai/dsh/lib/bin.js" --current-cli "$RUNNER_TEMP/host/node_modules/@deepseek-ai/dsh/lib/bin.js"
+      - name: Verify provider saves and recorded cache usage on both Hosts
+        if: matrix.node == '26.x'
+        run: |
+          python3 -B test/provider-cache-live.py --previous --cli "$RUNNER_TEMP/previous/node_modules/@deepseek-ai/dsh/lib/bin.js"
+          python3 -B test/provider-cache-live.py --cli "$RUNNER_TEMP/host/node_modules/@deepseek-ai/dsh/lib/bin.js"

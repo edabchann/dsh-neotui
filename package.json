@@ -1,6 +1,6 @@
 {
   "name": "dsh-neotui",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Keyboard-first Vim/tmux-style terminal client for DeepSeek Harness",
   "type": "module",
   "engines": {
@@ -16,15 +16,24 @@
   "files": [
     "bin",
     "src",
+    "docs/workbench.md",
+    "docs/compatibility.md",
+    "docs/assets/workbench.gif",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "start": "node bin/dsh-tui.js",
+    "dev:profile": "node scripts/dev-profile.mjs",
+    "demo": "node scripts/demo.mjs",
     "test": "node --test test/*.test.mjs",
     "test:pty": "python3 test/pty-crash.py",
-    "test:rc": "npm test && npm run test:pty"
+    "benchmark": "node scripts/benchmark.mjs",
+    "release:check": "node scripts/release.mjs check",
+    "test:install": "node scripts/release.mjs install",
+    "test:rc": "npm test && npm run test:pty && npm run test:install",
+    "prepublishOnly": "node scripts/release.mjs guard"
   },
   "repository": {
     "type": "git",

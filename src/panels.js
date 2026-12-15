@@ -1,13 +1,17 @@
 // panels.js — Command palette, model picker, workspace browser, trajectory
 // timeline, jobs/goal panels, and the terminal image viewer (kitty graphics
 // protocol with external-viewer / chafa fallbacks).
-import { Widget, ScrollView, Input, Popup, wrapIndex } from "./widgets.js";
+import { Widget, ScrollView, Input, Popup, wrapIndex, drawChoiceRow } from "./widgets.js";
 import { strWidth, truncate, pad, graphemes, graphemeWidth, bytesLabel, prettyJson, fmtDuration } from "./text.js";
 import { renderMd, C } from "./md.js";
-import { readdirSync, statSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readdirSync, statSync, readFileSync, existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, basename, extname, dirname } from "node:path";
-import { spawn, spawnSync, execFileSync } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
+import { ImageCache } from "./files/image.js";
+import { imageDimensions } from "./file-picker.js";
 
 import { parseChangeFrame, parseUnifiedPatch } from "./host-files.js";
 import { T, THEMES, setTheme, setThemePreview, clearThemePreview, themeName, renderedThemeName } from "./theme.js";
@@ -51,7 +55,7 @@ export class Picker extends Widget {
     this.query = "";
     this.sel = 0;
     this.scroll = 0;
-    this.input = new Input({ x: x + 1, y: y + 1, w: w - 2, h: 1, prompt: "❯ ", placeholder, bg: T.BG2 });
+    this.input = new Input({ x: x + 1, y: y + 1, w: w - 2, h: 1, prompt: "❯ ", placeholder });
   }
   filtered() {
     const scored = this.items
@@ -66,27 +70,27 @@ export class Picker extends Widget {
     if (this.input.value !== this.query) this.input.setValue(this.query);
     screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: T.BG2 });
     screen.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: K.ACCENT, bg: T.BG2 }, this.title);
+    if (this.h < 3) return;
+    Object.assign(this.input, { x: this.x + 1, y: this.y + 1, w: this.w - 2, bg: T.PANEL });
     this.input.render(screen);
     const list = this.filtered();
     const lh = this.h - 3;
+    if (!list.length && lh > 0) screen.text(this.x + 2, this.y + 2, truncate('没有匹配项', this.w - 4), { fg: T.DIM });
     if (this.sel < this.scroll) this.scroll = this.sel;
     if (this.sel >= this.scroll + lh) this.scroll = this.sel - lh + 1;
     for (let i = 0; i < lh; i++) {
       const idx = this.scroll + i;
       const it = list[idx];
       const y = this.y + 2 + i;
-      if (!it) { screen.hline(this.x + 1, this.x + this.w - 2, y, " ", { bg: T.BG2 }); continue; }
-      const sel = idx === this.sel;
-      screen.fillRect(this.x + 1, y, this.x + this.w - 2, y, " ", { bg: sel ? T.MENUSEL : T.BG2 });
-      const hint = it.hint ? "  " + it.hint : "";
-      screen.text(this.x + 2, y, truncate(it.label, this.w - 4 - strWidth(hint)), { fg: sel ? 0xffffff : K.TXT, bg: sel ? T.MENUSEL : T.BG2, attrs: sel ? 1 : 0 });
-      if (it.hint) screen.text(this.x + this.w - 2 - strWidth(hint), y, hint, { fg: K.DIM, bg: sel ? T.MENUSEL : T.BG2 });
+      if (!it) break;
+      drawChoiceRow(screen, this.x + 1, y, this.w - 2, it.label, { selected: idx === this.sel, hint: it.hint });
     }
   }
   onMouse(ev) {
     if (ev.kind === "press" && ev.button === 0) {
       const idx = this.scroll + (ev.y - this.y - 2);
       const list = this.filtered();
+      if (ev.y <= this.y || ev.y >= this.y + this.h - 1) return true;
       if (ev.y === this.y + 1) { this.input.onMouse(ev); return true; }
       if (idx >= 0 && idx < list.length) { this.onPick?.(list[idx]); return true; }
       return true;
@@ -103,7 +107,7 @@ export class Picker extends Widget {
       case "down": this.sel = wrapIndex(this.sel + 1, this.filtered().length); return true;
       case "enter": { const l = this.filtered(); if (l[this.sel]) { this.onPick?.(l[this.sel]); } return true; }
       case "escape": this.onCancel?.(); return true;
-      case "backspace": this.query = this.query.slice(0, -1); this.sel = 0; return true;
+      case "backspace": this.query = graphemes(this.query).slice(0, -1).join(''); this.sel = 0; return true;
       case "char": if (!ev.ctrl) { this.query += ev.text; this.sel = 0; return true; } return false;
     }
     return false;
@@ -235,21 +239,23 @@ export class ModelPickerBuffer extends Widget {
   }
   render(screen) {
     screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: T.BG2 });
-    screen.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: K.ACCENT, bg: T.BG2 }, this.w >= 44 ? " 选择模型 · / 筛选 · Ctrl+/ 退出 · Space 展开 · Enter 确认 " : " 选择模型 ");
+    screen.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: K.ACCENT, bg: T.BG2 }, this.w >= 48 ? '选择模型 · Space 展开 · Enter 确认' : '选择模型');
+    if (this.h < 3) return;
+    Object.assign(this.input, { x: this.x + 1, y: this.y + 1, w: this.w - 2, bg: this.filtering ? T.PANEL : T.BG2 });
+    this.input.placeholder = this.filtering ? '输入以筛选模型…' : '/ 筛选模型';
     this.input.prompt = this.filtering ? "/ " : "❯ ";
     this.input.setValue(this.filtering ? this.query : "");
     this.input.render(screen);
-    const lh = Math.max(1, this.h - 3);
+    const lh = this.h - 3;
     this.#clampScroll();
+    screen.text(this.x + 2, this.y + this.h - 1, truncate(this.filtering ? 'Ctrl+/ 退出筛选' : '↑↓ 选择 · / 筛选 · Esc 返回', this.w - 4), { fg: T.DIM });
     for (let i = 0; i < lh; i++) {
       const idx = this.scroll + i;
       const row = this.rows[idx];
       const y = this.y + 2 + i;
-      if (!row) { screen.hline(this.x + 1, this.x + this.w - 2, y, " ", { bg: T.BG2 }); continue; }
+      if (!row) break;
       const sel = idx === this.sel;
       const cur = this.app.currentModel;
-      screen.fillRect(this.x + 1, y, this.x + this.w - 2, y, " ", { bg: sel ? T.MENUSEL : T.BG2 });
-      const style = { fg: sel ? 0xffffff : K.TXT, bg: sel ? T.MENUSEL : T.BG2, attrs: sel ? 1 : 0 };
       let text;
       if (row.kind === "manage") text = "⚙ 管理供应商…";
       else if (row.kind === "provider") {
@@ -259,12 +265,13 @@ export class ModelPickerBuffer extends Widget {
         const mark = cur?.provider === row.model.provider && cur?.model === row.model.id ? "●" : "○";
         text = `    ${mark} ${row.model.id}${row.model.name !== row.model.id ? `  ${row.model.name}` : ""}`;
       }
-      screen.text(this.x + 2, y, truncate(text, this.w - 4), row.kind === "provider" ? { fg: K.ACCENT, bg: sel ? T.MENUSEL : T.BG2, attrs: sel ? 1 : 0 } : style);
+      drawChoiceRow(screen, this.x + 1, y, this.w - 2, text, { selected: sel, fg: row.kind === 'provider' ? T.ACCENT : T.TXT });
     }
   }
   onMouse(ev) {
     if (ev.kind === "press" && ev.button === 0) {
-      if (ev.y === this.y + 1) { this.input.onMouse(ev); return true; }
+      if (ev.y <= this.y || ev.y >= this.y + this.h - 1) return true;
+      if (ev.y === this.y + 1) { this.filtering = true; this.input.onMouse(ev); return true; }
       const idx = this.scroll + (ev.y - this.y - 2);
       if (idx >= 0 && idx < this.rows.length) { this.sel = idx; this.#activate(); }
       return true;
@@ -427,7 +434,7 @@ export class ThemePickerBuffer extends Widget {
     const previewing = renderedThemeName() !== themeName();
     s.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: K.ACCENT, bg: T.BG2 },
       `外观 · 配色方案${previewing ? ` · 预览: ${renderedThemeName()}` : ""}`);
-    s.text(this.x + 2, this.y + this.h - 1, "↑/↓ 即时预览 · Enter 应用（停留） · 双击应用 · Esc 恢复并关闭", { fg: K.FAINT, bg: T.BG2 });
+    s.text(this.x + 2, this.y + this.h - 1, truncate('↑↓ 预览 · Enter/双击应用 · Esc 返回', this.w - 4), { fg: T.DIM });
     const lh = Math.max(1, this.h - 4);
     if (this.sel < this.scroll) this.scroll = this.sel;
     if (this.sel >= this.scroll + lh) this.scroll = this.sel - lh + 1;
@@ -442,12 +449,13 @@ export class ThemePickerBuffer extends Widget {
       // live palette strip: panel / user / accent / ok / warn / err
       let px = this.x + 2;
       for (const key of ["PANEL", "USERBG", "ACCENT", "OK", "WARN", "ERR"]) {
+        if (px + 2 > this.x + this.w - 20) break;
         s.text(px, y, "  ", { bg: palette[key] ?? -1, fg: palette[key] ?? -1 });
         px += 2;
-        if (px > this.x + this.w - 4) break;
       }
-      s.text(px + 1, y, truncate(name, this.w - (px - this.x) - 8), { fg: sel ? 0xffffff : K.TXT, bg: sel ? T.MENUSEL : T.BG2, attrs: sel ? 1 : 0 });
-      if (current) s.text(this.x + this.w - 2 - strWidth("当前"), y, "当前", { fg: K.OK, bg: sel ? T.MENUSEL : T.BG2 });
+      const mark = current && this.w >= 18;
+      s.text(px + 1, y, truncate(name, this.w - (px - this.x) - (mark ? 8 : 3)), { fg: sel ? T.SELFG : T.TXT, attrs: sel ? 1 : 0 });
+      if (mark) s.text(this.x + this.w - 2 - strWidth("当前"), y, "当前", { fg: sel ? T.SELFG : T.OK });
     }
   }
 }
@@ -461,7 +469,15 @@ export class ArchivePanel extends Popup {
   items() { const ids = new Set(this.app.archivedSessionIds ?? []); return (this.app.sessions ?? []).filter((s) => ids.has(s.sessionId)); }
   rebuild() {
     const items = this.items(); this.sel = Math.min(this.sel, Math.max(0, items.length - 1));
-    this.lines = [[{ t: " ↑↓选择 · Enter打开历史 · y复制ID · e导出日志 · Esc关闭", fg: K.DIM }], ...(items.length ? items.map((s, i) => [{ t: ` ${i === this.sel ? "▸" : " "} ${truncate(s.projections?.values?.title ?? s.sessionId, this.w - 28)}  ${new Date(s.updatedAt).toLocaleString()}`, fg: i === this.sel ? K.ACCENT : K.TXT, bg: i === this.sel ? T.MENUSEL : -1 }]) : [[{ t: " 没有归档会话", fg: K.FAINT }]])];
+    this.rowBg = idx => items.length && idx === this.sel + 1 ? T.MENUSEL : undefined;
+    this.lines = [[{ t: ' ↑↓选择 · Enter打开历史 · y复制ID · e导出日志 · Esc关闭', fg: T.DIM }]];
+    if (!items.length) this.lines.push([{ t: ' 没有归档会话', fg: T.FAINT }]);
+    items.forEach((s, i) => {
+      const stamp = this.w >= 48 ? `  ${new Date(s.updatedAt).toLocaleString()}` : '';
+      const label = truncate(s.projections?.values?.title ?? s.sessionId, this.w - 7 - strWidth(stamp));
+      this.lines.push([{ t: ` ${i === this.sel ? '▸' : ' '} ${label}${stamp}`, fg: i === this.sel ? T.SELFG : T.TXT }]);
+    });
+    this.scrollY = Math.max(0, Math.min(this.sel, Math.max(this.scrollY, this.sel + 2 - this.contentRows())));
   }
   onKey(ev) {
     if (ev.type !== "key") return false; const items = this.items(), item = items[this.sel];
@@ -496,8 +512,16 @@ export class PresetPanel extends Popup {
   rebuild() {
     const item = this.items[this.sel], detail = this.detail; if (!item) return;
     this.title = `Agent 预设管理 · ${item.id}`;
+    this.rowBg = idx => idx === 1 ? T.PANEL : undefined;
     const trust = detail?.trust ?? item.trust ?? "?";
-    this.lines = [[{ t: " ↑↓选择 · PgUp/PgDn滚动 · Enter刷新 · c复制 · o打开目录 · x删除 · Esc关闭", fg: K.DIM }], [{ t: ` ${item.id} · ${trust === "system" ? "内置/只读" : "用户/可管理"}${item.isDefault ? " · 默认" : ""}`, fg: trust === "system" ? K.FAINT : K.ACCENT, bold: true }], [{ t: ` ${detail?.description ?? item.description ?? ""}`, fg: K.FAINT }], [{ t: "" }], ...String(detail?.content ?? "").split("\n").map((line) => [{ t: " " + truncate(line, this.w - 4), fg: K.TXT }])];
+    const actions = this.app.api.current ? "" : " · c复制 · o打开目录 · x删除";
+    const access = this.app.api.current ? "只读" : trust === "system" ? "内置/只读" : "用户/可管理";
+    this.lines = [
+      [{ t: ` ↑↓选择 · PgUp/PgDn滚动 · Enter刷新${actions} · Esc关闭`, fg: K.DIM }],
+      [{ t: ` ${item.id} · ${access}${item.isDefault ? " · 默认" : ""}`, fg: trust === "system" ? K.FAINT : K.ACCENT, bold: true }],
+      [{ t: ` ${detail?.description ?? item.description ?? ""}`, fg: K.FAINT }], [{ t: "" }],
+      ...String(detail?.content ?? "").split("\n").map((line) => [{ t: " " + truncate(line, this.w - 4), fg: K.TXT }]),
+    ];
   }
   #copy() {
     if (!this.meta.authorable) { this.app.toast("当前部署不允许创建用户预设"); return; }
@@ -516,6 +540,10 @@ export class PresetPanel extends Popup {
     if (ev.name === "up" || (ev.name === "char" && ev.key === "k")) { this.sel = wrapIndex(this.sel - 1, this.items.length); this.read(); return true; }
     if (ev.name === "down" || (ev.name === "char" && ev.key === "j")) { this.sel = wrapIndex(this.sel + 1, this.items.length); this.read(); return true; }
     if (ev.name === "enter") { this.read(); return true; }
+    if (this.app.api.current && ev.name === "char" && ["c", "o", "x"].includes(ev.key)) {
+      this.app.toast("当前 Host 仅支持查看预设，请在 DSH 中管理预设");
+      return true;
+    }
     if (ev.name === "char" && ev.key === "c") { this.#copy(); return true; }
     if (ev.name === "char" && ev.key === "o") { this.#open(); return true; }
     if (ev.name === "char" && ev.key === "x") { this.#remove(); return true; }
@@ -528,25 +556,25 @@ export class PresetPanel extends Popup {
 export function buildCommandPalette(app) {
   const w = Math.min(70, app.screen.w - 4), h = Math.min(26, app.screen.h - 4);
   const items = [
-    { label: "新建会话", hint: "n", action: () => app.newSession(), keywords: "new session create" },
+    { label: "新建会话", action: () => app.newSession(), keywords: "new session create" },
     { label: "新建工作区…", action: () => app.addWorkspace(), keywords: "new workspace create directory" },
-    { label: "打开会话…", hint: "o", action: () => app.openSessionPicker(), keywords: "open session" },
-    { label: "跨会话全文搜索", hint: "Ctrl+F /", action: () => app.startSearch(), keywords: "search find full text" },
+    { label: "打开会话…", action: () => app.openSessionPicker(), keywords: "open session" },
+    { label: "跨会话全文搜索", hint: "Ctrl+Space s", action: () => app.startSearch(), keywords: "search find full text" },
     { label: "重命名当前会话", action: () => app.renameCurrent(), keywords: "rename title" },
-    { label: "切换模型", hint: "m", action: () => { app.overlay = buildModelPicker(app); app.redraw(); }, keywords: "model provider llm" },
+    { label: "切换模型", hint: "/model", action: () => { app.overlay = buildModelPicker(app); app.redraw(); }, keywords: "model provider llm" },
     { label: "模式（Agent 预设）", action: () => app.showModePicker(), keywords: "mode preset standard code minimal cordis" },
     { label: "管理 Agent 预设", action: () => { app.overlay = new PresetPanel(app); app.redraw(); }, keywords: "preset inspect copy edit delete" },
     { label: "权限（沙箱 + 审批）", action: () => app.showPermissionPicker(), keywords: "permission sandbox read-only write full access" },
-    { label: "工作区文件", hint: "w", action: () => (app.showWorkspaceBuffer ? app.showWorkspaceBuffer() : app.setMode?.("workspace")), keywords: "workspace files tree" },
-    { label: "轨迹视图", hint: "t", action: () => app.setMode("trajectory"), keywords: "trajectory timeline trace" },
-    { label: "任务列表", hint: "j", action: () => app.showJobs(), keywords: "jobs tasks" },
-    { label: "目标状态", hint: "g", action: () => app.showGoal(), keywords: "goal objective" },
+    { label: "工作区文件", action: () => (app.showWorkspaceBuffer ? app.showWorkspaceBuffer() : app.setMode?.("workspace")), keywords: "workspace files tree" },
+    { label: "轨迹视图", action: () => app.setMode("trajectory"), keywords: "trajectory timeline trace" },
+    { label: "任务列表", action: () => app.showJobs(), keywords: "jobs tasks" },
+    { label: "目标状态", hint: "/goal", action: () => app.showGoal(), keywords: "goal objective" },
     { label: "刷新会话列表", action: () => app.refreshSessions(), keywords: "refresh reload" },
     { label: "查看归档会话", action: () => { app.overlay = new ArchivePanel(app); app.redraw(); }, keywords: "archive archived sessions history" },
     { label: "打开原始配置文件", action: async () => { try { const r = await app.api.call("settings.openDocument"); app.toast(r.opened ? "已在系统编辑器打开配置" : `配置文件: ${r.path}`); } catch (e) { app.toast(`打开配置失败: ${e.message}`); } }, keywords: "settings config raw document" },
     { label: "选择配色主题", action: () => { app.overlay = new ThemePickerBuffer(app); app.redraw(); }, keywords: "theme color scheme palette" },
     { label: "复制当前会话 ID", action: () => app.copyText(app.currentSession ?? ""), keywords: "copy id" },
-    { label: "退出", hint: "q", action: () => app.stop(), keywords: "quit exit" },
+    { label: "退出", hint: "Ctrl+Q", action: () => app.stop(), keywords: "quit exit" },
   ];
   return new Picker({
     x: Math.floor((app.screen.w - w) / 2), y: Math.floor((app.screen.h - h) / 2),
@@ -558,13 +586,26 @@ export function buildCommandPalette(app) {
 
 // ---- Workspace browser ----
 
+// Two-pane buffers share a single gutter and use the same quiet/active
+// surfaces as the provider form. Coordinates are panel-relative, not terminal.
+function splitSurface(screen, panel, mid, title, hint) {
+  const { x, y, w, h } = panel;
+  const right = x + w - 1, bottom = y + h - 1;
+  if (w <= 0 || h <= 0) return;
+  screen.fillRect(x, y, mid - 1, bottom, ' ', { bg: T.BG2 });
+  screen.vline(mid, y, bottom, '│', { fg: T.BORDER, bg: T.BG2 });
+  screen.fillRect(mid + 1, y, right, bottom, ' ', { bg: T.BG });
+  screen.text(x, y, truncate(title, mid - x), { fg: T.ACCENT, attrs: 1 });
+  screen.text(mid + 1, y, truncate(hint, right - mid), { fg: T.DIM });
+}
+
 export class WorkspacePanel extends Widget {
   constructor(app) {
     super({ x: 30, y: 0, w: app.screen.w - 30, h: app.screen.h - 1 });
     this.app = app;
     this.workspaces = [];
     this.tree = [];          // { depth, name, path, isDir, open, children? }
-    this.treeScroll = new ScrollView({ x: this.x + 1, y: this.y + 1, w: Math.floor(this.w / 2), h: this.h - 2, showScrollbar: true });
+    this.treeScroll = new ScrollView({ x: this.x, y: this.y + 1, w: Math.floor(this.w / 2), h: this.h - 2, showScrollbar: true });
     this.preview = new ScrollView({ x: this.x + Math.floor(this.w / 2) + 1, y: this.y + 1, w: this.w - Math.floor(this.w / 2) - 2, h: this.h - 2, showScrollbar: true });
     this.previewPath = null;
     this.query = "";
@@ -575,7 +616,7 @@ export class WorkspacePanel extends Widget {
   relayout(x, y, w, h) {
     this.x = x; this.y = y; this.w = w; this.h = h;
     const half = Math.floor(w / 2);
-    this.treeScroll.x = x + 1; this.treeScroll.y = y + 1; this.treeScroll.w = half; this.treeScroll.h = h - 2;
+    this.treeScroll.x = x; this.treeScroll.y = y + 1; this.treeScroll.w = half; this.treeScroll.h = h - 2;
     this.preview.x = x + half + 1; this.preview.y = y + 1; this.preview.w = w - half - 2; this.preview.h = h - 2;
   }
   async load() {
@@ -631,6 +672,7 @@ export class WorkspacePanel extends Widget {
       if (result.ok) rows = result.value;
       else rows = [];   // not-found or refused: never a local look-alike
     }
+    if (rows === null && (this.app.localHost === false || this.app.api?.modern)) rows = [];
     if (rows === null) {
       try {
         rows = readdirSync(node.path, { withFileTypes: true })
@@ -669,7 +711,16 @@ export class WorkspacePanel extends Widget {
       }
       return true;
     }
-    if (ev.x >= this.x + 1 && ev.x < this.x + Math.floor(this.w / 2)) {
+    if (this.query && ev.x < this.preview.x) {
+      const i = ev.y - this.y - 2;
+      const idx = i + this.searchScroll;
+      if (ev.kind === 'press' && ev.button === 0 && i >= 0 && i < this.h - 3 && this.searchResults[idx]) {
+        this.searchSel = idx;
+        void this.previewFile(this.searchResults[idx]);
+      }
+      return true;
+    }
+    if (this.treeScroll.inside(ev.x, ev.y)) {
       const idx = this.treeScroll.scrollY + (ev.y - this.treeScroll.y);
       const node = this.treeLinesNode(idx);
       if (node) {
@@ -724,6 +775,10 @@ export class WorkspacePanel extends Widget {
       this.#renderPreviewText(path, page.value.text);
       return;
     }
+    if (this.app.localHost === false || this.app.api?.modern) {
+      this.preview.setLines([[{ t: 'Host 文件服务不可用，未读取本机文件', fg: K.WARN }]]);
+      this.app.redraw(); return;
+    }
     try {
       const st = statSync(path);
       if (st.size > 256 * 1024) {
@@ -756,11 +811,9 @@ export class WorkspacePanel extends Widget {
     this.app.redraw();
   }
   render(screen) {
-    screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: T.BG2 });
     const mid = this.x + Math.floor(this.w / 2);
-    screen.put(mid, this.y, "┬", { fg: T.BORDER, bg: T.BG2 });
-    screen.vline(mid, this.y + 1, this.y + this.h - 1);
-    screen.text(this.x + 1, this.y, ` 工作区 (${this.workspaces.length}) — 点击目录展开，/ 搜索文件，右键添加工作区`, { fg: K.DIM, bg: T.BG2 });
+    splitSurface(screen, this, mid, ` 工作区 (${this.workspaces.length})`, ' 点击目录展开 · 输入搜索 · 右键添加工作区');
+    if (this.h < 2) return;
     if (this.query) {
       const results = [];
       const walk = (nodes) => {
@@ -771,7 +824,8 @@ export class WorkspacePanel extends Widget {
       };
       walk(this.tree);
       this.searchResults = results;
-      const visH = Math.max(1, this.h - 2);
+      screen.text(this.x, this.y + 1, truncate(` / ${this.query}`, mid - this.x), { fg: T.ACCENT });
+      const visH = Math.max(0, this.h - 3);
       if (this.searchSel < (this.searchScroll ?? 0)) this.searchScroll = this.searchSel;
       else if (this.searchSel >= (this.searchScroll ?? 0) + visH) this.searchScroll = this.searchSel - visH + 1;
       this.searchScroll = Math.max(0, Math.min(Math.max(0, results.length - visH), this.searchScroll ?? 0));
@@ -779,10 +833,10 @@ export class WorkspacePanel extends Widget {
         const idx = this.searchScroll + i;
         if (idx >= results.length) break;
         const sel = idx === this.searchSel;
-        screen.fillRect(this.x + 1, this.y + 2 + i, mid - 2, this.y + 2 + i, " ", { bg: sel ? K.MENUSEL : -1 });
-        screen.text(this.x + 2, this.y + 2 + i, truncate("⚲ " + basename(results[idx]), mid - 6), { fg: sel ? K.BOLD : K.TXT, bg: sel ? K.MENUSEL : -1 });
+        drawChoiceRow(screen, this.x, this.y + 2 + i, mid - this.x, '⚲ ' + basename(results[idx]), { selected: sel });
       }
-      screen.text(this.x + 1, this.y + this.h - 1, ` 匹配 ${results.length} 个文件 · Esc 退出搜索`, { fg: K.FAINT });
+      screen.text(this.x, this.y + this.h - 1, truncate(` 匹配 ${results.length} 个文件 · Esc 退出搜索`, mid - this.x), { fg: K.DIM });
+      this.preview.render(screen);
       return;
     }
     this.treeScroll.render(screen);
@@ -859,8 +913,7 @@ export class DirPicker extends Widget {
       const sel = idx === this.sel;
       const label = it.kind === "pick" ? it.name : it.kind === "create" ? it.name : it.kind === "parent" ? ".. （上级目录）" : "▸ " + it.name + "/";
       const fg = it.kind === "pick" ? K.OK : it.kind === "create" ? K.ACCENT : it.kind === "parent" ? K.DIM : K.TXT;
-      screen.fillRect(this.x + 1, y, this.x + this.w - 2, y, " ", { bg: sel ? T.MENUSEL : T.BG2 });
-      screen.text(this.x + 2, y, truncate(label, this.w - 4), { fg: sel ? 0xffffff : fg, bg: sel ? T.MENUSEL : T.BG2, attrs: sel ? 1 : 0 });
+      drawChoiceRow(screen, this.x + 1, y, this.w - 2, label, { selected: sel, fg });
     }
     screen.text(this.x + 2, this.y + this.h - 1, "↑↓/jk 移动 · Enter 进入/选择 · h/Backspace 上级 · Esc 取消", { fg: K.FAINT, bg: T.BG2 });
   }
@@ -914,11 +967,68 @@ export class AttachmentPanel extends Widget {
   constructor(app) { const w=Math.min(76,app.screen.w-4),h=Math.min(22,app.screen.h-4);super({x:Math.floor((app.screen.w-w)/2),y:Math.floor((app.screen.h-h)/2),w,h});this.app=app;this.sel=0;this.dArmed=false; }
   items(){return this.app.chat?.attachments??[];}
   close(){this.app.overlay=null;this.app.focus(this.app.chat.input);this.app.chat.inputChanged();this.app.redraw();}
-  openItem(external=false){const a=this.items()[this.sel];if(!a)return;if(external){if(!a.path){this.app.toast("这不是本地文件，无法用默认程序定位");return;}try{const cmd=process.platform==="darwin"?"open":"xdg-open";spawn(cmd,[a.path],{detached:true,stdio:"ignore"}).unref();}catch(e){this.app.toast(`打开失败: ${e.message}`);}return;}if(a.mediaType?.startsWith("image/"))this.app.openImage(a,{all:this.items(),index:this.sel,returnTo:this});else if(a.receiptId)this.app.toast(`Host 附件: ${a.name}${bytesLabel(a.bytes)?` · ${bytesLabel(a.bytes)}`:""} · 发送时随消息上传`);else if(a.binary)this.app.toast(`仅元数据: ${a.name}${bytesLabel(a.bytes)?` · ${bytesLabel(a.bytes)}`:""} · Host 附件接口不可用`);else this.app.toast(a.path?`文件: ${a.path}`:"这不是本地文件");}
-  remove(){const a=this.items()[this.sel];if(!a)return;this.app.chat.attachments.splice(this.sel,1);this.app.chat.clipboardImages=this.app.chat.clipboardImages.filter(x=>x.id!==a.id);this.sel=Math.max(0,Math.min(this.sel,this.items().length-1));this.app.chat.inputChanged();this.app.redraw();}
-  render(s){s.fillRect(this.x,this.y,this.x+this.w-1,this.y+this.h-1," ",{bg:T.BG2});s.box(this.x,this.y,this.x+this.w-1,this.y+this.h-1,{fg:K.ACCENT,bg:T.BG2},"附件管理器");const items=this.items();for(let i=0;i<Math.min(items.length,this.h-3);i++){const a=items[i],on=i===this.sel,y=this.y+1+i;s.fillRect(this.x+1,y,this.x+this.w-2,y," ",{bg:on?T.MENUSEL:T.BG2});const label=`${a.mediaType?.startsWith("image/")?"󰋩":"󰈔"} ${a.name}${a.receiptId?` · ${bytesLabel(a.bytes)||"?"} · Host 附件`:a.binary?` · ${bytesLabel(a.bytes)||"?"} · 仅元数据`:""}`;s.text(this.x+2,y,truncate(label,this.w-6),{fg:on?T.SELFG:K.TXT,bg:on?T.MENUSEL:T.BG2});}if(!items.length)s.text(this.x+2,this.y+2,"暂无附件",{fg:K.FAINT,bg:T.BG2});s.text(this.x+2,this.y+this.h-1,"Enter 查看 · Shift+Enter/双击 默认程序 · dd 移除 · Esc 退出",{fg:K.FAINT,bg:T.BG2});}
-  onKey(ev){const ch=ev.type==="text"?ev.text:ev.type==="key"&&ev.name==="char"?ev.key:null;if(ch==="d"){if(this.dArmed){this.dArmed=false;this.remove();}else{this.dArmed=true;this.app.toast("再按 d 删除附件");}return true;}if(ev.type!=="key"){this.dArmed=false;return false;}if(ev.name==="escape"){this.close();return true;}if(ev.name==="up"||(ev.name==="char"&&ev.key==="k")){this.dArmed=false;this.sel=wrapIndex(this.sel-1,this.items().length);return true;}if(ev.name==="down"||(ev.name==="char"&&ev.key==="j")){this.dArmed=false;this.sel=wrapIndex(this.sel+1,this.items().length);return true;}if(ev.name==="enter"){this.dArmed=false;this.openItem(!!ev.shift);return true;}this.dArmed=false;return false;}
-  onMouse(ev){if(ev.kind==="press"&&ev.button===0){const i=ev.y-this.y-1;if(i>=0&&i<this.items().length){const now=Date.now();this.sel=i;if(this.lastClick&&now-this.lastClick<400)this.openItem(true);this.lastClick=now;}return true;}return false;}
+  openItem(external=false) {
+    const a = this.items()[this.sel]; if (!a) return;
+    if (a.pending) return this.app.toast('正在上传 · x 取消');
+    if (external) {
+      if (!a.path || (a.source !== 'local' && this.app.localHost !== true)) return this.app.toast('非本地路径，无法用默认程序定位');
+      const cmd = process.platform === 'darwin' ? 'open' : 'xdg-open';
+      const child = spawn(cmd, [a.path], { detached:true, stdio:'ignore' });
+      child.on('error',e=>this.app.toast(`打开失败: ${e.message}`)); child.unref(); return;
+    }
+    if (a.mediaType?.startsWith('image/')) this.app.openImage(a,{all:this.items(),index:this.sel,returnTo:this});
+    else if (a.receiptId) this.app.toast(`Host 附件: ${a.name} · ${bytesLabel(a.bytes)} · 发送时随消息提交`);
+    else if (a.binary) this.app.toast(`仅元数据: ${a.name} · ${a.error ?? 'Host 附件接口不可用'}`);
+    else this.app.toast(a.path ?? '这不是本地文件');
+  }
+  remove() {
+    const item = this.items()[this.sel]; if (!item) return;
+    item.controller?.abort();
+    this.app.chat.attachments.splice(this.sel,1);
+    const images = this.app.chat.clipboardImages;
+    const idx = images.findIndex(x => x.id === item.id);
+    if (idx >= 0) images.splice(idx,1);
+    this.sel = Math.max(0,Math.min(this.sel,this.items().length-1));
+    this.app.chat.inputChanged(); this.app.redraw();
+  }
+  render(s) {
+    s.fillRect(this.x,this.y,this.x+this.w-1,this.y+this.h-1,' ',{bg:T.BG2});
+    s.box(this.x,this.y,this.x+this.w-1,this.y+this.h-1,{fg:K.ACCENT,bg:T.BG2},'附件管理器');
+    const items=this.items(); this.offset=Math.max(0,this.sel-this.h+4);
+    items.slice(this.offset,this.offset+this.h-3).forEach((a,i)=>{
+      const on = i+this.offset===this.sel, y=this.y+1+i, bg=on?T.MENUSEL:T.BG2;
+      s.fillRect(this.x+1,y,this.x+this.w-2,y,' ',{bg});
+      const state = a.pending ? `${a.phase === 'uploading'?'上传':'读取'} ${a.percent ?? '…'}%` : a.receiptId ? 'Host 附件' : a.binary ? `仅元数据 · ${a.error ?? '不可发送'}` : '图片';
+      s.text(this.x+2,y,truncate(`${a.source ?? 'clipboard'} · ${a.name} · ${bytesLabel(a.bytes)||'?'} · ${state}`,this.w-6),{fg:on?T.SELFG:K.TXT,bg});
+    });
+    if(!items.length)s.text(this.x+2,this.y+2,'暂无附件',{fg:K.FAINT,bg:T.BG2});
+    s.text(this.x+2,this.y+this.h-1,truncate('Enter 查看 · Shift+Enter 打开 · x 取消 · r 重试 · dd 移除 · Esc 退出',this.w-4),{fg:K.FAINT,bg:T.BG2});
+  }
+  onKey(ev) {
+    const ch=ev.type==='text'?ev.text:ev.name==='char'?ev.key:ev.name;
+    const item=this.items()[this.sel];
+    if (ch==='d') {
+      if (this.dArmed) { this.dArmed=false; this.remove(); }
+      else { this.dArmed=true; this.app.toast('再按 d 删除附件'); }
+      return true;
+    }
+    this.dArmed=false;
+    if (ch==='x' && item?.pending) {
+      if (item.controller) item.controller.abort(); else this.remove();
+    } else if (ch==='r' && item?.binary) void this.app.retryUpload(item);
+    else if (ch==='escape'||ch==='q') this.close();
+    else if (ch==='up'||ch==='k') this.sel=wrapIndex(this.sel-1,this.items().length);
+    else if (ch==='down'||ch==='j') this.sel=wrapIndex(this.sel+1,this.items().length);
+    else if (ch==='enter') this.openItem(!!ev.shift);
+    else return false;
+    return true;
+  }
+  onMouse(ev) {
+    if(ev.kind!=='press'||ev.button!==0) return false;
+    const i=ev.y-this.y-1+(this.offset??0);
+    if(i>=0&&i<this.items().length){const now=Date.now();if(this.sel===i&&this.lastClick&&now-this.lastClick<400)this.openItem(true);this.sel=i;this.lastClick=now;}
+    return true;
+  }
 }
 
 export class FilePicker extends Widget {
@@ -929,7 +1039,21 @@ export class FilePicker extends Widget {
   load() { try { this.entries = readdirSync(this.path, { withFileTypes: true }).filter((e) => !e.name.startsWith(".")).sort((a,b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name)); } catch (e) { this.entries = []; this.app.toast(`读取失败: ${e.message}`); } this.sel = 0; this.scroll = 0; this.app.redraw(); }
   items() { return [{ name: "..", dir: true }, ...this.entries.map((e) => ({ name: e.name, dir: e.isDirectory() }))]; }
   activate() { const it = this.items()[this.sel]; if (!it) return; const path = it.name === ".." ? dirname(this.path) : join(this.path, it.name); if (it.dir) { this.path = path; this.load(); } else this.onPick?.(path); }
-  render(s) { s.fillRect(this.x,this.y,this.x+this.w-1,this.y+this.h-1," ",{bg:T.BG2}); s.box(this.x,this.y,this.x+this.w-1,this.y+this.h-1,{fg:K.ACCENT,bg:T.BG2},"Yazi 风格文件选择"); s.text(this.x+2,this.y+1,truncate(this.path,this.w-4),{fg:K.DIM,bg:T.BG2}); const items=this.items(), n=this.h-4; if(this.sel<this.scroll)this.scroll=this.sel; if(this.sel>=this.scroll+n)this.scroll=this.sel-n+1; for(let i=0;i<n;i++){const idx=this.scroll+i,it=items[idx];if(!it)continue;const on=idx===this.sel,y=this.y+2+i;s.fillRect(this.x+1,y,this.x+this.w-2,y," ",{bg:on?T.MENUSEL:T.BG2});s.text(this.x+2,y,`${it.dir?"▸":"·"} ${truncate(it.name,this.w-7)}${it.dir?"/":""}`,{fg:on?T.SELFG:it.dir?K.ACCENT:K.TXT,bg:on?T.MENUSEL:T.BG2});} s.text(this.x+2,this.y+this.h-1,"↑↓/jk 选择 · Enter/l 打开 · h上级 · Esc取消",{fg:K.FAINT,bg:T.BG2}); }
+  render(s) {
+    s.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, ' ', { bg: T.BG2 });
+    s.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: T.ACCENT, bg: T.BG2 }, 'Yazi 风格文件选择');
+    if (this.h < 3) return;
+    s.text(this.x + 2, this.y + 1, truncate(this.path, this.w - 4), { fg: T.DIM });
+    const items = this.items(), n = this.h - 4;
+    this.scroll = Math.max(0, Math.min(this.sel, Math.max(this.scroll, this.sel - n + 1)));
+    for (let i = 0; i < n; i++) {
+      const idx = this.scroll + i, it = items[idx];
+      if (!it) break;
+      const label = `${it.dir ? '▸' : '·'} ${it.name}${it.dir ? '/' : ''}`;
+      drawChoiceRow(s, this.x + 1, this.y + 2 + i, this.w - 2, label, { selected: idx === this.sel, fg: it.dir ? T.ACCENT : T.TXT });
+    }
+    s.text(this.x + 2, this.y + this.h - 1, truncate('↑↓/jk 选择 · Enter/l 打开 · h上级 · Esc取消', this.w - 4), { fg: T.DIM });
+  }
   onKey(ev){if(ev.type!=="key")return false;const n=this.items().length;if(ev.name==="escape"){this.onCancel?.();return true;}if(ev.name==="up"||(ev.name==="char"&&ev.key==="k")){this.sel=wrapIndex(this.sel-1,n);return true;}if(ev.name==="down"||(ev.name==="char"&&ev.key==="j")){this.sel=wrapIndex(this.sel+1,n);return true;}if(ev.name==="enter"||(ev.name==="char"&&ev.key==="l")){this.activate();return true;}if(ev.name==="backspace"||(ev.name==="char"&&ev.key==="h")){this.path=dirname(this.path);this.load();return true;}return false;}
   onMouse(ev){if(ev.kind==="press"&&ev.button===0){const idx=this.scroll+ev.y-this.y-2;if(idx>=0&&idx<this.items().length){this.sel=idx;this.activate();}return true;}if(ev.kind==="wheel-up"){this.sel=wrapIndex(this.sel-1,this.items().length);return true;}if(ev.kind==="wheel-down"){this.sel=wrapIndex(this.sel+1,this.items().length);return true;}return false;}
 }
@@ -1438,7 +1562,7 @@ export class TrajectoryPanel extends Widget {
     this.view.setLines(lines);
   }
   render(screen) {
-    screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", {});
+    screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, ' ', { bg: T.BG });
     if (this.loading && this.steps.length === 0) {
       screen.text(this.x + 2, this.y + 1, "加载轨迹…", { fg: K.FAINT });
       return;
@@ -1571,6 +1695,8 @@ export class ImagePopup extends Popup {
     this.sessionId = sessionId;
     this.returnTo = returnTo;
     this.data = null;
+    this.imageCache = new ImageCache();
+    this.kittyImage = null;
     this.imageKey = "";
     this.kittySentKey = "";
     this.kittyId = Math.floor(Math.random() * 2147483646) + 1;
@@ -1592,7 +1718,7 @@ export class ImagePopup extends Popup {
     this.index = (idx + this.refs.length) % this.refs.length;
     this.ref = this.refs[this.index];
     this.data = null;
-    this.chafaTmp = null;
+    this.kittyImage = null;
     this.kittySentKey = "";
     this.kittyId = Math.floor(Math.random() * 2147483646) + 1;
     this.kittyIds.add(this.kittyId);
@@ -1619,6 +1745,7 @@ export class ImagePopup extends Popup {
     return super.onMouse(ev);
   }
   closePreview() {
+    this.loading?.abort();
     this.#deleteKittyImage();
     // Defensive cleanup for every id allocated while browsing this gallery.
     // Some terminals may process a switch/delete out of order under load.
@@ -1632,75 +1759,74 @@ export class ImagePopup extends Popup {
     } else this.app.closeOverlay();
   }
   copyImage() {
-    try { const child = spawn("wl-copy", ["--type", this.ref?.mediaType ?? "image/png"], { stdio: ["pipe", "ignore", "ignore"] }); child.stdin.end(this.data); this.app.toast("图片已复制到剪贴板"); }
+    if (!this.data) return;
+    try {
+      const child = execFile("wl-copy", ["--type", this.mediaType], { timeout: 4000, maxBuffer: 65536 },
+        error => this.app.toast(error ? "复制图片失败，请检查 wl-copy" : "图片已复制到剪贴板"));
+      child.stdin.on("error", () => {}).end(this.data);
+    }
     catch (e) { this.app.toast(`复制图片失败: ${e.message}`); }
   }
   async load() {
+    this.loading?.abort();
+    this.loading = new AbortController();
+    const { signal } = this.loading;
+    const ref = this.ref;
     try {
-      let attachment;
-      if (this.ref?.data && this.ref?.mediaType) {
-        this.data = Buffer.from(this.ref.data, "base64"); attachment = this.ref;
-      } else {
-        if (!this.sessionId || !this.ref?.attachmentId) throw new Error("无附件引用");
-        const res = await this.app.api.call("session.attachment", { sessionId: this.sessionId, attachmentId: this.ref.attachmentId });
-        this.data = Buffer.from(res.data ?? "", "base64"); attachment = res.attachment;
+      let encoded = ref?.data;
+      if (!encoded) {
+        if (!this.sessionId || !ref?.attachmentId) throw new Error("无附件引用");
+        const res = await this.app.api.call("session.attachment", { sessionId: this.sessionId, attachmentId: ref.attachmentId });
+        if (signal.aborted) return;
+        encoded = res?.data;
       }
-      // Kitty's `a=T` payload is raw RGBA/RGB unless `f=100` is used for PNG.
-      // Normalize clipboard JPEG/WebP/GIF to PNG before transmission; sending
-      // compressed JPEG bytes as raw pixels caused terminal parser failures.
-      if (kittyCapable() && attachment.mediaType !== "image/png") {
-        try { const converted = spawnSyncSafeBuffer("magick", ["-", "png:-"], this.data, 5000); if (converted?.length) { this.data = converted; attachment = { ...attachment, mediaType: "image/png" }; } } catch {}
-      }
-      this.pixelWidth = attachment.width ?? this.pixelWidth;
-      this.pixelHeight = attachment.height ?? this.pixelHeight;
-      if ((!this.pixelWidth || !this.pixelHeight) && this.data) {
-        try { const identify = spawnSyncSafe("magick", ["identify", "-format", "%w %h", "-"], 4000, this.data); const [pw, ph] = String(identify ?? "").trim().split(/\s+/).map(Number); if (pw > 0 && ph > 0) { this.pixelWidth = pw; this.pixelHeight = ph; } } catch {}
-      }
+      if (typeof encoded !== "string" && !(encoded instanceof Uint8Array)) throw new Error("无图片数据");
+      if (Buffer.byteLength(encoded, "base64") > 32 * 1024 * 1024) throw new Error("图片过大");
+      const data = Buffer.from(encoded, "base64");
+      const dims = imageDimensions(data);
+      if (!dims?.width || !dims.height || dims.width * dims.height > 64_000_000) throw new Error("图片格式或尺寸无效");
+      // Keep the original for copy/open. Only the Kitty payload is a PNG.
+      this.data = data;
+      this.mediaType = `image/${dims.format.toLowerCase()}`;
+      this.pixelWidth = dims.width;
+      this.pixelHeight = dims.height;
       this.title = this.galleryTitle();
-      this.lines = [[{ t: `${attachment.mediaType} · ${attachment.width ? `${attachment.width}×${attachment.height} · ` : ""}${Math.round(this.data.length / 1024)}KB`, fg: K.DIM }], [{ t: `Enter/双击 默认程序 · y 复制 · Esc 关闭${this.refs.length > 1 ? " · ←/→ 切换" : ""}`, fg: K.FAINT }]];
-      this.renderImage();
+      this.lines = [[{ t: `${this.mediaType} · ${dims.width}×${dims.height} · ${Math.round(data.length / 1024)}KB`, fg: K.DIM }], [{ t: `Enter/双击 默认程序 · y 复制 · Esc 关闭${this.refs.length > 1 ? " · ←/→ 切换" : ""}`, fg: K.FAINT }]];
+      if (kittyCapable() && this.app.term?.kitty !== false) {
+        const image = await this.imageCache.get(data, dims, signal);
+        if (signal.aborted) return;
+        this.kittyImage = image;
+        this.imageKey = image.key;
+      } else {
+        const text = await this.tryChafa(data, signal);
+        if (signal.aborted) return;
+        if (text) this.lines = text.trimEnd().split("\n").map(line => [{ t: truncate(line, this.w - 4), fg: K.TXT }]);
+        else this.lines.push([{ t: "终端不支持 Kitty，且无可用的 chafa 预览", fg: K.DIM }]);
+      }
     } catch (e) {
+      if (signal.aborted) return;
       this.lines = [[{ t: `加载失败: ${e.message}`, fg: K.ERR }]];
     }
     this.app.redraw();
   }
-  renderImage() {
-    if (kittyCapable()) {
-      this.kittyLines = 0;
-      this.kittyCols = 0;
-      // mark: kitty transmission happens in App after frame render (raster overlay)
-      this.imageKey = `${this.data.length}:${Date.now()}`;
-      this.app.toast("kitty 图形协议显示");
-      return;
-    }
-    // non-kitty: try chafa for an in-terminal preview
-    if (this.tryChafa()) return;
-    this.lines = [
-      [{ t: `${this.ref?.mediaType ?? "image"} · ${this.pixelWidth && this.pixelHeight ? `${this.pixelWidth}×${this.pixelHeight} · ` : ""}${Math.round((this.data?.length ?? 0) / 1024)}KB`, fg: K.TXT }],
-      [{ t: "终端不支持 Kitty 图形协议；Enter 用默认程序打开 · y 复制 · Esc 返回", fg: K.DIM }],
-    ];
+  tryChafa(data, signal) {
+    const size = `${Math.max(1, Math.min(70, this.w - 6))}x${Math.max(4, this.h - 6)}`;
+    return new Promise(resolve => {
+      const child = execFile("chafa", ["--format", "symbols", "--colors", "none", "--animate", "off", "--size", size, "-"],
+        { signal, encoding: "utf8", timeout: 4000, maxBuffer: 128 * 1024 }, (error, out) => resolve(error ? null : out));
+      child.stdin.on("error", () => resolve(null)).end(data);
+    });
   }
-  tryChafa() {
+  async openExternal() {
+    if (!this.data) return;
     try {
-      const tmp = join(tmpdir(), `dsh-tui-${Date.now()}.${extname(this.ref?.name ?? "img") || "png"}`);
-      writeFileSync(tmp, this.data);
-      const out = spawnSyncSafe("chafa", ["--format", "symbols", "--size", `${Math.min(70, this.w - 6)}x${Math.max(4, this.h - 6)}`, tmp], 4000);
-      if (out) {
-        this.lines = out.split("\n").map((l) => [{ t: truncate(l, this.w - 4), fg: K.TXT }]);
-        this.chafaTmp = tmp;
-        return true;
-      }
-    } catch {}
-    return false;
-  }
-  openExternal() {
-    try {
-      const ext = extname(this.ref?.name ?? "img") || ".png";
-      const tmp = join(tmpdir(), `dsh-tui-${Date.now()}${ext}`);
-      writeFileSync(tmp, this.data ?? Buffer.alloc(0));
+      const tmp = join(tmpdir(), `dsh-tui-${randomUUID()}.${this.mediaType.slice(6)}`);
+      await writeFile(tmp, this.data, { flag: "wx", mode: 0o600 });
       const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
       const args = process.platform === "win32" ? ["/c", "start", "", tmp] : [tmp];
-      spawn(cmd, args, { detached: true, stdio: "ignore" }).unref();
+      const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+      child.on("error", error => this.app.toast(`打开失败: ${error.message}`));
+      child.unref();
       this.app.toast(`已在查看器中打开: ${tmp}`);
     } catch (e) {
       this.app.toast(`打开失败: ${e.message}`);
@@ -1708,7 +1834,7 @@ export class ImagePopup extends Popup {
   }
   kittyTransmit() {
     // kitty graphics protocol: transmit + place. Returns ANSI or "".
-    if (!this.data || !kittyCapable() || this.app.term?.kitty === false) return "";
+    if (!this.kittyImage || !kittyCapable() || this.app.term?.kitty === false) return "";
     const maxW = Math.min(70, this.w - 6), maxH = Math.max(4, this.h - 7);
     // Terminal cells are roughly twice as tall as wide. Fit by source aspect
     // ratio so a portrait screenshot cannot spill over the popup/TUI.
@@ -1719,7 +1845,7 @@ export class ImagePopup extends Popup {
     // image instead of streaming the full base64 payload on every frame.
     if (this.kittySentKey === this.imageKey) return "";
     this.kittySentKey = this.imageKey;
-    const b64 = this.data.toString("base64");
+    const b64 = this.kittyImage.base64;
     const chunks = [];
     for (let i = 0; i < b64.length; i += 4096) chunks.push(b64.slice(i, i + 4096));
     // Only the first chunk carries transmission metadata; continuation chunks
@@ -1739,16 +1865,6 @@ export class ImagePopup extends Popup {
     const place = `\x1b_Ga=p,i=${this.kittyId},c=${cols},r=${rows},q=2\x1b\\`;
     return payload + move + place;
   }
-}
-
-function spawnSyncSafeBuffer(cmd, args, input, timeoutMs) {
-  try { const r = spawnSync(cmd, args, { input, timeout: timeoutMs, stdio: ["pipe", "pipe", "ignore"], maxBuffer: 32 * 1024 * 1024 }); return r.status === 0 ? r.stdout : null; } catch { return null; }
-}
-
-function spawnSyncSafe(cmd, args, timeoutMs, input = null) {
-  try {
-    return execFileSync(cmd, args, { input, timeout: timeoutMs, encoding: "utf8", stdio: [input ? "pipe" : "ignore", "pipe", "ignore"] });
-  } catch { return null; }
 }
 
 // ---- ControlPanel: leader panel (快捷键 / 命令 / 设置，Tab 翻页；设置内 Shift+Tab 次级翻页) ----
@@ -1847,52 +1963,85 @@ export class ControlPanel extends Widget {
   render(screen) {
     const s = screen;
     s.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: T.PANEL });
-    s.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: T.ACCENT, bg: T.PANEL }, " 控制面板");
+    s.box(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, { fg: T.ACCENT, bg: T.PANEL });
+    if (this.h < 3 || this.w < 5) return;
     let tx = this.x + 2;
+    const width = this.w - 4;
+    const compact = strWidth(this.pages.join('  ')) + 2 > width;
     this.pages.forEach((name, i) => {
       const sel = i === this.page;
-      s.text(tx, this.y, ` ${name} `, { fg: sel ? T.SELFG : T.DIM, bg: sel ? T.ACCENT : -1, attrs: sel ? 1 : 0 });
+      if (compact && !sel) return;
+      const label = compact ? truncate(` ${name} ${i + 1}/${this.pages.length} · Tab 翻页`, width) : ` ${name} `;
+      s.text(tx, this.y, label, { fg: sel ? T.SELFG : T.DIM, bg: sel ? T.MENUSEL : T.PANEL, attrs: sel ? 1 : 0 });
       tx += strWidth(` ${name} `);
     });
-    s.text(this.x + this.w - 18, this.y, "Tab/←→ 翻页", { fg: T.FAINT });
+    if (this.w >= 56) s.text(this.x + this.w - 18, this.y, 'Tab/←→ 翻页', { fg: T.DIM });
     const items = this.items();
     if (this.sel >= items.length) this.sel = Math.max(0, items.length - 1);
-    const visible = Math.max(1, this.h - 3);
+    const visible = this.h - 3;
     if (this.sel < this.scroll) this.scroll = this.sel;
     else if (this.sel >= this.scroll + visible) this.scroll = this.sel - visible + 1;
     this.scroll = Math.max(0, Math.min(Math.max(0, items.length - visible), this.scroll));
-    if(this.page===0){s.text(this.x+2,this.y+1,"KEY",{fg:T.PURPLE,bg:T.PANEL,attrs:1});s.text(this.x+13,this.y+1,"ACTION",{fg:T.OK,bg:T.PANEL,attrs:1});s.text(this.x+this.w-24,this.y+1,"等价命令",{fg:T.ACCENT,bg:T.PANEL,attrs:1});}
-    if(this.page===1){s.text(this.x+2,this.y+1,"MODE",{fg:T.PURPLE,bg:T.PANEL,attrs:1});s.text(this.x+13,this.y+1,"KEY1",{fg:T.ACCENT,bg:T.PANEL,attrs:1});s.text(this.x+31,this.y+1,"KEY2",{fg:T.ACCENT,bg:T.PANEL,attrs:1});s.text(this.x+49,this.y+1,"FUNCTION",{fg:T.OK,bg:T.PANEL,attrs:1});}
-    if(this.page===3&&this.pluginFilter){s.text(this.x+2,this.y+1,`/ ${this.pluginQuery}`,{fg:T.ACCENT,bg:T.PANEL,attrs:1});}
+    const columns = (y, values, selected = false) => {
+      const offsets = this.page === 0 ? [0, 11, width - 22] : [0, 11, 29, 47];
+      const colors = this.page === 0 ? [T.PURPLE, T.TXT, T.ACCENT] : [T.PURPLE, T.ACCENT, T.ACCENT, T.TXT];
+      values.forEach((value, i) => {
+        const space = (offsets[i + 1] ?? width) - offsets[i] - 1;
+        s.text(this.x + 2 + offsets[i], y, truncate(value ?? '', space), { fg: selected ? T.SELFG : colors[i], attrs: selected ? 1 : 0 });
+      });
+    };
+    const wide = this.w >= 68;
+    if (wide && this.page === 0) columns(this.y + 1, ['KEY', 'ACTION', '等价命令']);
+    else if (wide && this.page === 1) columns(this.y + 1, ['MODE', 'KEY1', 'KEY2', 'FUNCTION']);
+    else {
+      const label = this.page === 4 && this.pluginFilter ? `/ ${this.pluginQuery}` : `控制面板 · ${this.pages[this.page]} (${items.length})`;
+      s.text(this.x + 2, this.y + 1, truncate(label, width), { fg: T.ACCENT, attrs: 1 });
+    }
     for (let i = 0; i < visible; i++) {
       const idx = this.scroll + i;
       const it = items[idx];
-      if (!it) { s.hline(this.x + 1, this.x + this.w - 2, this.y + 2 + i, " ", { bg: T.PANEL }); continue; }
+      if (!it) break;
       const sel = idx === this.sel;
-      s.fillRect(this.x + 1, this.y + 2 + i, this.x + this.w - 2, this.y + 2 + i, " ", { bg: sel ? T.MENUSEL : T.PANEL });
-      const label = it[0];
-      if(this.page===0){const [k, d2] = label.split("  ", 2);s.text(this.x+2,this.y+2+i,pad(k,9),{fg:T.PURPLE,bg:sel?T.MENUSEL:T.PANEL,attrs:sel?1:0});s.text(this.x+13,this.y+2+i,pad(truncate(d2, 30), 32),{fg:T.OK,bg:sel?T.MENUSEL:T.PANEL,attrs:sel?1:0});s.text(this.x+this.w-24,this.y+2+i,truncate(it[1]??"",22),{fg:T.ACCENT,bg:sel?T.MENUSEL:T.PANEL});}
-      else if(this.page===1){const [mode,key1,key2]=label.split("\t");s.text(this.x+2,this.y+2+i,pad(mode,9),{fg:T.PURPLE,bg:sel?T.MENUSEL:T.PANEL,attrs:sel?1:0});s.text(this.x+13,this.y+2+i,pad(truncate(key1,16),17),{fg:T.ACCENT,bg:sel?T.MENUSEL:T.PANEL,attrs:sel?1:0});s.text(this.x+31,this.y+2+i,pad(truncate(key2,16),17),{fg:T.ACCENT,bg:sel?T.MENUSEL:T.PANEL,attrs:sel?1:0});s.text(this.x+49,this.y+2+i,truncate(it[1],this.w-52),{fg:T.OK,bg:sel?T.MENUSEL:T.PANEL,attrs:sel?1:0});}
-      else{s.text(this.x + 2, this.y + 2 + i, truncate(label, this.w - 34), { fg: sel ? T.BOLD : T.TXT, bg: sel ? T.MENUSEL : T.PANEL, attrs: sel ? 1 : 0 });if (it[1]) s.text(this.x + this.w - 30, this.y + 2 + i, truncate(it[1], 28), { fg: T.FAINT, bg: sel ? T.MENUSEL : T.PANEL });}
+      const y = this.y + 2 + i;
+      if (wide && this.page < 2) {
+        if (sel) s.hline(this.x + 1, this.x + this.w - 2, y, ' ', { bg: T.MENUSEL });
+        const fields = this.page === 0 ? it[0].split('  ', 2) : it[0].split('\t');
+        columns(y, [...fields, it[1]], sel);
+      } else {
+        const shortcut = this.page === 1;
+        const hint = shortcut ? it[0].split('\t').slice(1).join(' / ') : it[1];
+        drawChoiceRow(s, this.x + 1, y, this.w - 2, shortcut ? it[1] : it[0], { selected: sel, hint, bg: T.PANEL });
+      }
     }
-    s.text(this.x + 2, this.y + this.h - 1, this.page===0?"按行首键执行（同 NORMAL 前缀层） · ↑↓/Enter 也可以 · Esc 关闭":this.page===1?"↑↓ 选择 · Enter 编辑 · Shift+Tab 轮换模式 · Alt+Enter 恢复默认 · Esc 关闭":this.page===3?`/ 筛选插件 · Ctrl+/ 清除 · ↑↓ 选择 · Esc 关闭${this.pluginQuery?` · ${this.pluginQuery}`:""}`:"↑↓ 选择 · Enter 执行 · Esc 关闭", { fg: T.FAINT });
+    const hint = this.page === 0 ? '按行首键或 Enter 执行 · Esc 关闭'
+      : this.page === 1 ? 'Enter 编辑 · Shift+Tab 轮换模式 · Alt+Enter 恢复默认 · Esc 关闭'
+      : this.page === 4 ? '/ 筛选插件 · Ctrl+/ 清除 · Esc 关闭' : '↑↓ 选择 · Enter 执行 · Esc 关闭';
+    s.text(this.x + 2, this.y + this.h - 1, truncate(hint, width), { fg: T.DIM });
   }
   onKey(ev) {
-    if(this.page===3&&this.pluginFilter){if(ev.type==="text"){this.pluginQuery+=ev.text;this.sel=0;return true;}if(ev.type==="key"&&ev.name==="backspace"){this.pluginQuery=this.pluginQuery.slice(0,-1);this.sel=0;return true;}if(ev.type==="key"&&ev.name==="enter"){this.pluginFilter=false;return true;}if(ev.type==="key"&&ev.ctrl&&(ev.key==="/"||ev.key==="_")){this.pluginFilter=false;this.pluginQuery="";return true;}}
-    if(this.page===3&&ev.type==="text"&&ev.text==="/"){this.pluginFilter=true;this.pluginQuery="";return true;}
-    if (ev.type !== "key") return false;
-    if(this.page===3&&ev.name==="char"&&ev.key==="/"){this.pluginFilter=true;this.pluginQuery="";return true;}
-    if(this.page===3&&ev.ctrl&&(ev.key==="/"||ev.key==="_")){this.pluginQuery="";return true;}
-    if (ev.name === "escape") { this.app.closeOverlay(); return true; }
-    // Prefix page: a plain one-key press fires the mapped command — but ONLY
-    // while the prefix page itself is on screen (leader-style EDITING logic).
-    if (this.page === 0 && ev.name === "char" && !ev.ctrl && !ev.alt) {
-      const key = ev.key ?? "";
-      const row = this.prefixRows().find(([k]) => k === key || (k === key.toUpperCase() && ev.shift && k !== key));
-      if (row) { row[3](); this.app.redraw(); return true; }
+    if (this.page === 4) {
+      const char = ev.type === 'text' ? ev.text : ev.name === 'char' && !ev.ctrl && !ev.alt ? ev.text ?? ev.key : '';
+      if (ev.ctrl && (ev.key === '/' || ev.key === '_')) { this.pluginFilter = false; this.pluginQuery = ''; return true; }
+      if (this.pluginFilter) {
+        if (char) { this.pluginQuery += char; this.sel = 0; return true; }
+        if (ev.name === 'backspace') { this.pluginQuery = graphemes(this.pluginQuery).slice(0, -1).join(''); this.sel = 0; return true; }
+        if (ev.name === 'enter') { this.pluginFilter = false; return true; }
+      } else if (char === '/') { this.pluginFilter = true; this.pluginQuery = ''; return true; }
     }
-    if(this.page===0&&ev.name==="backtab"){const it=this.items()[this.sel],id=it?.[3];if(id){const b=keyBindings()[id],modes=["normal","insert","all"],mode=modes[(modes.indexOf(b.mode)+1)%3];setKeyBinding(id,{...b,mode});this.app.toast(`适用模式: ${mode.toUpperCase()}`);}return true;}
-    if(this.page===0&&ev.alt&&ev.name==="enter"){const id=this.items()[this.sel]?.[3];if(id){resetKeyBinding(id);this.app.toast("已恢复默认快捷键");}return true;}
+    // Ordinary terminals send printable prefixes as text. Only a single
+    // unmodified character on the prefix page may execute a command.
+    if (this.page === 0 && !ev.ctrl && !ev.alt) {
+      const raw = ev.type === 'text' ? ev.text : ev.type === 'key' && ev.name === 'char' ? ev.text ?? ev.key : '';
+      if (raw?.length === 1) {
+        const key = ev.shift ? (raw === '/' ? '?' : raw.toUpperCase()) : raw;
+        const row = this.prefixRows().find(([k]) => k === key);
+        if (row) { row[3](); this.app.redraw(); return true; }
+      }
+    }
+    if (ev.type !== 'key') return false;
+    if (ev.name === "escape") { this.app.closeOverlay(); return true; }
+    if(this.page===1&&ev.name==="backtab"){const it=this.items()[this.sel],id=it?.[3];if(id){const b=keyBindings()[id],modes=["normal","insert","all"],mode=modes[(modes.indexOf(b.mode)+1)%3];setKeyBinding(id,{...b,mode});this.app.toast(`适用模式: ${mode.toUpperCase()}`);}return true;}
+    if(this.page===1&&ev.alt&&ev.name==="enter"){const id=this.items()[this.sel]?.[3];if(id){resetKeyBinding(id);this.app.toast("已恢复默认快捷键");}return true;}
     if (ev.name === "tab" || ev.name === "right") {
       this.page = (this.page + 1) % this.pages.length;
       this.sel = 0;
@@ -1906,7 +2055,7 @@ export class ControlPanel extends Widget {
     if (ev.name === "down") { this.sel = wrapIndex(this.sel + 1, this.items().length); this.app.redraw(); return true; }
     if (ev.name === "enter") {
       const it = this.items()[this.sel];
-      if(this.page===0&&it?.[3]){this.editShortcut(it[3]);return true;}
+      if(this.page===1&&it?.[3]){this.editShortcut(it[3]);return true;}
       if (it && it[2]) { it[2](); this.app.redraw(); }
       return true;
     }
@@ -1916,6 +2065,7 @@ export class ControlPanel extends Widget {
     if (ev.kind === "press" && ev.button === 0) {
       if (ev.y === this.y) {
         // top page tabs
+        if (strWidth(this.pages.join('  ')) + 2 > this.w - 4) return true;
         let tx = this.x + 2;
         for (let i = 0; i < this.pages.length; i++) {
           const wTab = strWidth(` ${this.pages[i]} `);
@@ -1933,12 +2083,14 @@ export class ControlPanel extends Widget {
         }
         return true;
       }
+      if (ev.y < this.y + 2 || ev.y >= this.y + this.h - 1) return true;
       const idx = this.scroll + (ev.y - this.y - 2);
       const items = this.items();
       if (idx >= 0 && idx < items.length && (ev.y - this.y - 2) < this.h - 3) {
         this.sel = idx;
         const it = items[idx];
-        if (it && it[2]) { it[2](); this.app.redraw(); }
+        if (this.page === 1 && it?.[3]) this.editShortcut(it[3]);
+        else if (it && it[2]) { it[2](); this.app.redraw(); }
         else this.app.redraw();
         return true;
       }
@@ -1960,11 +2112,12 @@ export class JobsPanel extends Popup {
     const h = Math.max(10, Math.min(34, app.screen.h - 4));
     super({
       x: Math.max(0, Math.floor((app.screen.w - w) / 2)), y: Math.max(0, Math.floor((app.screen.h - h) / 2)), w, h,
-      title: "后台活动（Ctrl+J）", lines: [],
+      title: "后台活动", lines: [],
       buttons: [{ label: "关闭(q)", action: "close" }],
       onAction: () => app.closeOverlay(),
       scrollable: true, // expanded details scroll instead of being clipped
     });
+    this.rowBg = idx => this.rowOf[idx] === this.sel ? T.MENUSEL : undefined;
     this.app = app;
     this.page = "jobs";
     this.jobs = jobs;
@@ -2032,10 +2185,10 @@ export class JobsPanel extends Popup {
       if (this.subagentError) { lines.push([{ t: ` 子代理加载失败: ${this.subagentError}`, fg: K.ERR }]); rowOf.push(-1); }
       if (!this.subagents.length && !this.subagentError) { lines.push([{ t: " （当前会话没有子代理）", fg: K.FAINT }]); rowOf.push(-1); }
       for (let i = 0; i < this.subagents.length; i++) {
-        const child = this.subagents[i], bg = i === this.sel ? T.MENUSEL : T.BG2;
+        const child = this.subagents[i];
         const status = child.activity ?? child.status ?? child.mode ?? "idle";
         const open = this.expanded.has(i);
-        lines.push([{ t: ` ${open ? "▾" : "▸"} ◇ ${truncate(child.label ?? child.sessionId ?? child.id ?? "子代理", 42)} `, fg: K.TXT, bg, bold: i === this.sel }, { t: status, fg: status === "running" ? K.WARN : K.DIM, bg }]); rowOf.push(i);
+        lines.push([{ t: ` ${open ? "▾" : "▸"} ◇ ${truncate(child.label ?? child.sessionId ?? child.id ?? "子代理", 42)} `, fg: i === this.sel ? T.SELFG : K.TXT, bold: i === this.sel }, { t: status, fg: status === "running" ? K.WARN : K.DIM }]); rowOf.push(i);
         if (this.expanded.has(i)) for (const [key, value] of Object.entries(child)) { const shown = typeof value === "object" ? (prettyJson(JSON.stringify(value)) ?? JSON.stringify(value)) : value; lines.push([{ t: `      ${key}: ${truncate(shown, this.w - 16)}`, fg: K.DIM }]); rowOf.push(-1); }
       }
       this.lines = lines; this.rowOf = rowOf; this.#ensureVisible(); return;
@@ -2050,11 +2203,10 @@ export class JobsPanel extends Popup {
       const icon = j.status === "running" ? "⚙" : j.status === "completed" ? "✓" : j.status === "failed" ? "✗" : "·";
       const color = j.status === "running" ? K.WARN : j.status === "completed" ? K.OK : j.status === "failed" ? K.ERR : K.DIM;
       const open = this.expanded.has(i);
-      const bg = i === this.sel ? T.MENUSEL : T.BG2;
       lines.push([
-        { t: ` ${open ? "▾" : "▸"} ${icon} ${truncate(j.kind, 14)}`, fg: color, bold: true, bg },
-        { t: ` ${truncate(j.label, 36)}`, fg: K.TXT, bg },
-        { t: ` ${j.status}`, fg: K.DIM, bg },
+        { t: ` ${open ? "▾" : "▸"} ${icon} ${truncate(j.kind, 14)}`, fg: color, bold: true },
+        { t: ` ${truncate(j.label, 36)}`, fg: i === this.sel ? T.SELFG : K.TXT },
+        { t: ` ${j.status}`, fg: K.DIM },
       ]);
       rowOf.push(i);
       if (open) for (const fl of this.#detailLines(j)) { lines.push(fl); rowOf.push(-1); }
@@ -2122,6 +2274,7 @@ export class QueuePanel extends Popup {
       title: "排队命令 · j/k 选择 · Enter 展开 · PgUp/PgDn 滚动 · ? 帮助",
       lines: [], buttons: [], scrollable: true,
     });
+    this.rowBg = idx => this.rowOf[idx] === this.sel ? T.MENUSEL : undefined;
     this.app = app;
     this.items = items;
     this.sel = 0;
@@ -2218,12 +2371,12 @@ export class QueuePanel extends Popup {
       const placement = item.placement === "queued" ? "⏳" : item.placement === "steering" ? "↪" : "ℹ";
       lines.push([{
         t: `${selected ? "▸" : " "} ${open ? "▾" : "▸"} ${placement} ${truncate(text || item.id, this.w - 10)}`,
-        fg: selected ? T.SELFG : K.TXT, bg: selected ? T.MENUSEL : -1, bold: selected,
+        fg: selected ? T.SELFG : K.TXT, bold: selected,
       }]);
       rowOf.push(i);
       if (open) {
         for (const line of this.#detailLines(item)) {
-          lines.push(line.map((seg) => ({ ...seg, bg: selected ? T.MENUSEL : seg.bg })));
+          lines.push(line);
           rowOf.push(i);
         }
       }
@@ -2349,6 +2502,7 @@ export class GoalPanel extends Popup {
   constructor(app) {
     super({ x: 4, y: 2, w: Math.max(24, Math.min(96, app.screen.w - 8)), h: Math.max(10, Math.min(app.screen.h - 4, 34)), title: "目标与任务", lines: [], buttons: [], scrollable: true });
     this.app = app; this.busy = false; this.actionSel = 0; this.actions = []; this.actionRows = []; this.rebuild();
+    this.rowBg = idx => idx === this.actionRows[this.actionSel] ? T.MENUSEL : undefined;
   }
   /** Called by App when a live goal/todo projection arrives while open. */
   sync() { this.rebuild(); this.app.redraw(); }
@@ -2383,7 +2537,7 @@ export class GoalPanel extends Popup {
     this.actionRows = [];
     for (let i = 0; i < this.actions.length; i++) {
       const action = this.actions[i], selected = i === this.actionSel; this.actionRows[i] = lines.length;
-      lines.push([{ t: ` ${selected ? "▸" : " "} ${action.label}`, fg: action.danger ? K.ERR : selected ? T.SELFG : K.TXT, bg: selected ? T.MENUSEL : -1, bold: selected }]);
+      lines.push([{ t: ` ${selected ? "▸" : " "} ${action.label}`, fg: action.danger ? K.ERR : selected ? T.SELFG : K.TXT, bold: selected }]);
     }
     lines.push([{ t: "" }, { t: ` 任务清单（${todos.filter((t) => t.status === "completed").length}/${todos.length}）`, fg: K.ACCENT, bold: true }]);
     for (const todo of todos) {
@@ -2473,17 +2627,34 @@ export class SettingsPanel extends Widget {
     this.editing = false;
     this.editPath = null;
     this.secrets = new Set();
-    const listW = 26;
-    this.nsList = new ScrollView({ x: this.x + 1, y: this.y + 1, w: listW, h: this.h - 2, showScrollbar: true });
-    this.tree = new ScrollView({ x: this.x + listW + 1, y: this.y + 1, w: this.w - listW - 2, h: this.h - 3, showScrollbar: true });
-    this.input = new Input({ x: this.x + listW + 1, y: this.y + this.h - 2, w: this.w - listW - 2, h: 1, prompt: "值: ", placeholder: "输入新值，Enter 暂存，Esc 取消" });
+    // Browsing namespaces must not discard a staged edit or activate the
+    // provider link until Enter. Keep the cursor separate from the open item.
+    this.nsCursor = 0;
+    this.rowCursor = 0;
+    this.inList = false;
+    this.nsList = new ScrollView({
+      rowBg: i => this.inList && i === this.nsCursor ? T.MENUSEL : i === this.nsIdx ? T.PANEL : undefined,
+      rowFg: i => this.inList && i === this.nsCursor ? T.SELFG : i === this.nsIdx ? T.ACCENT : undefined,
+    });
+    this.tree = new ScrollView({
+      rowBg: i => !this.inList && i === this.rowCursor ? T.MENUSEL : undefined,
+      rowFg: i => !this.inList && i === this.rowCursor ? T.SELFG : undefined,
+    });
+    this.input = new Input({ h: 1, prompt: '值: ', placeholder: '输入新值，Enter 暂存，Esc 取消' });
+    this.relayout(this.x, this.y, this.w, this.h);
   }
   relayout(x, y, w, h) {
     this.x = x; this.y = y; this.w = w; this.h = h;
-    const listW = 26;
-    this.nsList.x = x + 1; this.nsList.y = y + 1; this.nsList.w = listW; this.nsList.h = h - 2;
-    this.tree.x = x + listW + 1; this.tree.y = y + 1; this.tree.w = w - listW - 2; this.tree.h = h - 3;
-    this.input.x = x + listW + 1; this.input.y = y + h - 2; this.input.w = w - listW - 2;
+    const listW = Math.max(0, Math.min(26, Math.floor(w / 3)));
+    const treeW = Math.max(0, w - listW - 1);
+    Object.assign(this.nsList, { x, y: y + 1, w: listW, h: Math.max(0, h - 2) });
+    Object.assign(this.tree, { x: x + listW + 1, y: y + 1, w: treeW, h: Math.max(0, h - 2) });
+    Object.assign(this.input, { x: this.tree.x, y: y + h - 1, w: treeW });
+    if (this.layoutHeight !== h) {
+      this.nsList.reveal(this.nsCursor);
+      this.tree.reveal(this.rowCursor);
+      this.layoutHeight = h;
+    }
   }
   async load() {
     try {
@@ -2517,11 +2688,15 @@ export class SettingsPanel extends Widget {
     this.selectNs(0);
   }
   selectNs(i) {
-    this.nsIdx = Math.max(0, Math.min(this.namespaces.length - 1, i));
+    this.nsCursor = Math.max(0, Math.min(this.namespaces.length - 1, i));
+    const ns = this.namespaces[this.nsCursor];
+    if (!ns) return;
+    if (ns.modelsEntry) { (this.app.showModelsBuffer ? this.app.showModelsBuffer() : this.app.setMode?.('models')); return; }
+    this.nsIdx = this.nsCursor;
+    this.rowCursor = 0;
+    this.inList = false;
     this.pendingOps = [];
     this.editing = false;
-    const ns = this.namespaces[this.nsIdx];
-    if (ns.modelsEntry) { (this.app.showModelsBuffer ? this.app.showModelsBuffer() : this.app.setMode?.("models")); return; }
     this.secrets = new Set((ns.secrets ?? []).map((s) => JSON.stringify(s.path ?? [])));
     this.rebuildRows();
     const items = this.namespaces.map((n) => ({
@@ -2530,17 +2705,33 @@ export class SettingsPanel extends Widget {
       badge: n.applies === "live" ? "" : "↻",
       data: n,
     }));
-    this.nsList.setLines(items.map((it) => it.lines ?? this.nsRow(it)));
+    this.nsList.setLines(items.map(it => this.nsRow(it)));
     this.nsItems = items;
+    this.nsList.reveal(this.nsIdx);
+    this.tree.reveal(0);
     this.app.redraw();
   }
   nsRow(it) {
-    return [{ t: `${it.badge ? it.badge + " " : ""}${truncate(it.text, 20)}`, fg: 0xd4d8dd, bold: false }, { t: " " + it.sub, fg: 0x8b939e }];
+    const hint = this.nsList.w >= 20 && !it.data.modelsEntry ? ` ${it.sub}` : '';
+    const prefix = it.badge ? ` ${it.badge} ` : ' ';
+    const width = this.nsList.w - strWidth(prefix + hint) - 1;
+    return [{ t: prefix + truncate(it.text, width), fg: T.TXT }, { t: hint, fg: T.DIM }];
   }
   rebuildRows() {
     const ns = this.namespaces[this.nsIdx];
     if (!ns) { this.rows = []; this.tree.setLines([]); return; }
     const value = applyOps(ns.value, this.pendingOps);
+    // Host secret metadata does not necessarily cover arbitrary header maps.
+    // Redact the working copy before flattening, including the header names;
+    // never mutate the original settings or write this placeholder back.
+    const hideHeaders = (obj) => {
+      if (!obj || typeof obj !== 'object') return;
+      for (const key of Object.keys(obj)) {
+        if (key.toLowerCase() === 'headers') obj[key] = '（已隐藏 · 只读）';
+        else hideHeaders(obj[key]);
+      }
+    };
+    hideHeaders(value);
     const rows = [];
     flattenJson(value, [], rows);
     this.rows = rows;
@@ -2554,59 +2745,86 @@ export class SettingsPanel extends Widget {
     else if (vt === "object") v = Array.isArray(r.value) ? `[${Object.keys(r.value).length}]` : `{${Object.keys(r.value).length}}`;
     else v = String(r.value);
     if (this.secrets.has(JSON.stringify(r.path))) v = "•••••";
-    const segs = [{ t: p, fg: K.TXT }];
+    const segs = [{ t: ' ' + p, fg: K.TXT }];
     if (!(vt === "object" && r.value !== null)) segs.push({ t: " = ", fg: K.FAINT }, { t: v, fg: TYPE_COLORS[vt] ?? K.TXT, bold: vt !== "string" });
     return segs;
   }
   currentNs() { return this.namespaces[this.nsIdx]; }
   render(screen) {
-    screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", {});
-    const mid = this.x + 26;
-    screen.vline(mid, this.y, this.y + this.h - 1, "│", { fg: T.BORDER });
-    screen.text(this.x + 1, this.y, " 设置 — 点击值编辑，Ctrl+S 保存，Esc 返回", { fg: K.DIM });
+    if (this.w <= 0 || this.h <= 0) return;
+    const mid = this.tree.x - 1, right = this.x + this.w - 1, bottom = this.y + this.h - 1;
+    screen.fillRect(this.x, this.y, mid - 1, bottom, ' ', { bg: T.BG2 });
+    screen.fillRect(mid + 1, this.y, right, bottom, ' ', { bg: T.BG });
+    screen.vline(mid, this.y, bottom, '│', { fg: T.BORDER, bg: T.BG2 });
+    screen.text(this.x, this.y, truncate(' 设置', this.nsList.w), { fg: this.inList ? T.ACCENT : T.DIM, attrs: 1 });
+    if (this.nsItems && (this.listWidth !== this.nsList.w || this.listTheme !== renderedThemeName())) {
+      this.nsList.setLines(this.nsItems.map(it => this.nsRow(it)));
+      this.listWidth = this.nsList.w;
+      this.listTheme = renderedThemeName();
+    }
     this.nsList.render(screen);
     const ns = this.currentNs();
     if (ns) {
-      const revTag = ns.local ? "" : ` rev${ns.revision}`;
-      screen.text(this.x + 28, this.y, ` ${ns.ns}${revTag}  ${this.writable === false && !ns.local ? "(只读)" : ""}`, { fg: K.ACCENT, bold: true });
-      const pend = this.pendingOps.length ? `  ⚠ ${this.pendingOps.length} 项待保存` : "";
-      if (pend) screen.text(this.x + 28 + strWidth(` ${ns.ns}${revTag}  `), this.y, pend, { fg: K.WARN });
+      const revTag = ns.local || ns.revision == null ? '' : ` rev${ns.revision}`;
+      const flag = this.writable === false && !ns.local ? ' 只读' : this.pendingOps.length ? ` 待保存 ${this.pendingOps.length}` : '';
+      const title = truncate(` ${ns.ns}${revTag}`, this.tree.w - strWidth(flag));
+      screen.text(this.tree.x, this.y, title, { fg: this.inList ? T.DIM : T.ACCENT, attrs: 1 });
+      if (flag) screen.text(this.tree.x + strWidth(title), this.y, truncate(flag, this.tree.w), { fg: T.WARN });
     }
     this.tree.render(screen);
+    if (this.h < 2) return;
     if (this.editing) {
-      screen.hline(this.x + 27, this.x + this.w - 1, this.y + this.h - 3, "─", { fg: 0x3a424c });
-      screen.text(this.x + 28, this.y + this.h - 3, `编辑 ${this.editPath.join(".")}`, { fg: K.WARN, bold: true });
+      screen.text(this.x, bottom, truncate(' Enter 暂存 · Esc 取消', this.nsList.w), { fg: T.DIM });
+      this.input.bg = T.PANEL;
       this.input.render(screen);
+    } else {
+      screen.hline(this.x, right, bottom, ' ', { bg: T.BG2 });
+      const hint = this.w < 50 ? ' Tab 切栏 · Enter 确认 · Ctrl+S 保存' : ' Tab 切栏 · ↑↓ 选择 · Enter 打开/编辑 · Ctrl+S 保存 · Esc 返回';
+      screen.text(this.x, bottom, truncate(hint, this.w), { fg: T.DIM });
     }
   }
+  #activateRow(idx) {
+    const row = this.rows[idx];
+    if (!row) return false;
+    this.inList = false;
+    this.rowCursor = idx;
+    if (this.writable === false && !this.currentNs()?.local) { this.app.toast('设置为只读'); return true; }
+    if (row.path.at(-1)?.toLowerCase() === 'headers') {
+      this.app.toast('请求头在通用设置中只读，供应商公开请求头请在模型供应商中编辑');
+      return true;
+    }
+    if (typeof row.value === 'boolean') {
+      this.pendingOps.push({ op: 'set', path: row.path, value: !row.value });
+      this.rebuildRows();
+    } else if (typeof row.value === 'string' || typeof row.value === 'number' || row.value === null) {
+      this.editPath = row.path;
+      this.editing = true;
+      this.input.masked = this.secrets.has(JSON.stringify(row.path));
+      // Never carry an undo snapshot from a masked setting into a plain one.
+      this.input.undoStack = [];
+      this.input.redoStack = [];
+      this.input.setValue(row.value === null ? '' : String(row.value), { select: row.value !== null });
+    }
+    return true;
+  }
   onMouse(ev) {
-    if (ev.x < this.x + 26) {
+    if (this.nsList.inside(ev.x, ev.y)) {
+      if (this.nsList.lines.length > this.nsList.h && ev.x === this.nsList.x + this.nsList.w - 1) return this.nsList.onMouse(ev);
       if (ev.kind === "press" && ev.button === 0) {
         const idx = ev.y - this.nsList.y + this.nsList.scrollY;
-        if (idx >= 0 && idx < this.namespaces.length) { this.selectNs(idx); return true; }
+        if (idx >= 0 && idx < this.namespaces.length) {
+          if (idx !== this.nsIdx) this.selectNs(idx);
+          else this.inList = false;
+          return true;
+        }
       }
       return this.nsList.onMouse(ev);
     }
     if (this.editing && this.input.inside(ev.x, ev.y)) return this.input.onMouse(ev);
-    if (ev.kind === "press" && ev.button === 0) {
-      const idx = this.tree.scrollY + (ev.y - this.tree.y);
-      const row = this.rows[idx];
-      if (row) {
-        if (typeof row.value === "boolean") {
-          this.pendingOps.push({ op: "set", path: row.path, value: !row.value });
-          this.rebuildRows();
-          return true;
-        }
-        if (typeof row.value === "string" || typeof row.value === "number" || row.value === null) {
-          this.editPath = row.path;
-          this.editing = true;
-          this.input.setValue(row.value === null ? "" : String(row.value), { select: row.value !== null });
-          return true;
-        }
-        return false;
-      }
-    }
-    return false;
+    if (!this.tree.inside(ev.x, ev.y)) return false;
+    if (this.tree.lines.length > this.tree.h && ev.x === this.tree.x + this.tree.w - 1) return this.tree.onMouse(ev);
+    if (ev.kind === 'press' && ev.button === 0) return this.#activateRow(this.tree.scrollY + ev.y - this.tree.y);
+    return this.tree.onMouse(ev);
   }
   onKey(ev) {
     if (this.editing) {
@@ -2626,14 +2844,26 @@ export class SettingsPanel extends Widget {
     if (ev.type !== "key") return false;
     if (ev.name === "escape") { this.app.closeFullBuffer?.() ?? this.app.setMode?.("chat"); return true; }
     if (ev.ctrl && ev.key === "s") { this.save(); return true; }
-    if (ev.name === "up" || ev.name === "down" || ev.name === "pgup" || ev.name === "pgdn") return this.tree.scroll(ev.name === "up" || ev.name === "pgup" ? -3 : 3);
-    if (ev.name === "enter") {
-      const idx = this.tree.scrollY;
-      const row = this.rows[idx];
-      if (row && (typeof row.value === "string" || typeof row.value === "number")) {
-        this.editPath = row.path; this.editing = true; this.input.setValue(String(row.value), { select: true });
-        return true;
-      }
+    if (['left', 'right', 'tab', 'backtab'].includes(ev.name)) {
+      this.inList = ev.name === 'left' || (ev.name !== 'right' && !this.inList);
+      if (this.inList) { this.nsCursor = this.nsIdx; this.nsList.reveal(this.nsIdx); }
+      else this.tree.reveal(this.rowCursor);
+      return true;
+    }
+    const view = this.inList ? this.nsList : this.tree;
+    const cursor = this.inList ? 'nsCursor' : 'rowCursor';
+    const delta = { up: -1, down: 1, pgup: -view.h, pgdn: view.h, home: -view.lines.length, end: view.lines.length }[ev.name];
+    if (delta != null) {
+      this[cursor] = Math.max(0, Math.min(view.lines.length - 1, this[cursor] + delta));
+      view.reveal(this[cursor]);
+      return true;
+    }
+    if (ev.name === 'enter') {
+      view.reveal(this[cursor]);
+      if (!this.inList) return this.#activateRow(this.rowCursor);
+      if (this.nsCursor !== this.nsIdx) this.selectNs(this.nsCursor);
+      else this.inList = false;
+      return true;
     }
     return false;
   }
@@ -2725,7 +2955,7 @@ export class EditPopup extends Popup {
       lines.push([{ t: " 已输入:", fg: K.DIM, underline: true }]);
       const n = Array.from(this.input.value).length;
       lines.push(n === 0
-        ? [{ t: "（未输入 — 留空保持现有密钥不变）", fg: K.FAINT }]
+        ? [{ t: "（未输入 — 留空保持现有值不变）", fg: K.FAINT }]
         : [{ t: " " + "•".repeat(Math.min(n, 40)) + (n > 40 ? "…" : ""), fg: K.TXT }, { t: `（${n} 字符）`, fg: K.FAINT }]);
     } else {
       lines.push([{ t: " 当前值预览:", fg: K.DIM, underline: true }]);
@@ -2788,10 +3018,25 @@ export class EditPopup extends Popup {
   }
 }
 
-/** The wire protocols the pi-ai adapter accepts, most-reached first — the
- *  same union the web settings page reads out of the namespace schema, so the
- *  choices offered here cannot drift from the ones the host validates. */
-const API_PROTOCOLS = ["openai-completions", "openai-responses", "anthropic-messages"];
+import { compatOptions, supportsCompat } from './provider-compat.js';
+import { advancedOptions, discoveryMessage, optionNumber, parseHeader, providerFields, providerIssue, publicHeaders, safeEndpoint } from './provider-options.js';
+
+/** Fallback for Hosts without settings schema metadata. */
+const API_PROTOCOLS = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
+// Provider defaults only. The Host applies compat switches to matching model
+// protocols; absent values inherit rather than forcing a gateway policy.
+const CACHE_OPTIONS = [
+  { key: 'cacheRetention', label: '提示缓存保留', values: ['short', 'long', 'none'], hint: 'short 短期 · long 长期 · none 关闭' },
+  { key: 'compat.promptCacheKeyMode', label: '提示缓存键', values: ['auto', 'enabled', 'disabled'],
+    apis: ['openai-completions', 'openai-responses'], hint: 'OpenAI · enabled 在缓存开启时发送 prompt_cache_key' },
+  { key: 'compat.supportsLongCacheRetention', label: '端点支持长期缓存', values: [true, false],
+    apis: ['openai-completions', 'openai-responses', 'anthropic-messages'], hint: '仅在端点支持时开启' },
+  { key: 'compat.cacheControlFormat', label: '缓存标记格式', values: ['anthropic'],
+    apis: ['openai-completions'], hint: '仅限接受 Anthropic 标记的 Chat Completions 网关' },
+  { key: 'compat.supportsCacheControlOnTools', label: '工具定义缓存标记', values: [true, false],
+    apis: ['anthropic-messages'], hint: 'Anthropic · 工具定义允许 cache_control' },
+];
+
 /** pi-ai reasoning levels the adapter schema accepts, in escalation order. */
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** Request modalities the pi-ai adapter schema accepts (audio is NOT one of
@@ -2857,15 +3102,46 @@ function configAt(value, path) {
   return current;
 }
 
+function setConfigAt(value, path, next) {
+  let owner = value;
+  for (const key of path.slice(0, -1)) owner = owner[key] ??= {};
+  owner[path.at(-1)] = next;
+}
+
+function unsetConfigAt(value, path) {
+  let owner = value;
+  for (const key of path.slice(0, -1)) {
+    if (!isRecord(owner?.[key])) return;
+    owner = owner[key];
+  }
+  if (owner && path.length) delete owner[path.at(-1)];
+  for (let i = path.length - 2; i >= 0; i--) {
+    const parent = configAt(value, path.slice(0, i));
+    const key = path[i];
+    if (isRecord(parent?.[key]) && Object.keys(parent[key]).length === 0) delete parent[key];
+  }
+}
+
 /** Minimal field operations rooted at an arbitrary provider settings address. */
 function profileOps(base, before, after) {
   const previous = isRecord(before) ? before : {};
   const next = isRecord(after) ? after : {};
   const ops = [];
+  // The editor only owns public metadata. Never replay a sibling credential
+  // (or a redacted placeholder) in an operation targeting one public header.
+  if (previous.headers || next.headers) {
+    const keys = new Set([...publicHeaders(previous.headers), ...publicHeaders(next.headers)]);
+    for (const key of keys) {
+      const path = [...base, 'headers', key];
+      const value = next.headers?.[key];
+      if (value !== previous.headers?.[key]) ops.push(value === undefined ? { op: 'unset', path } : { op: 'set', path, value });
+    }
+  }
   for (const [field, value] of Object.entries(next)) {
+    if (field === 'headers') continue;
     if (JSON.stringify(previous[field]) !== JSON.stringify(value)) ops.push({ op: "set", path: [...base, field], value });
   }
-  for (const field of Object.keys(previous)) if (!(field in next)) ops.push({ op: "unset", path: [...base, field] });
+  for (const field of Object.keys(previous)) if (field !== 'headers' && !(field in next)) ops.push({ op: "unset", path: [...base, field] });
   return ops;
 }
 
@@ -2878,14 +3154,7 @@ function providerOps(before, after, wholeRoutes = new Set()) {
       ops.push({ op: "set", path: ["providers", route], value: profile });
       continue;
     }
-    const priorFields = previous ?? {};
-    for (const [field, value] of Object.entries(profile)) {
-      if (JSON.stringify(priorFields[field]) === JSON.stringify(value)) continue;
-      ops.push({ op: "set", path: ["providers", route, field], value });
-    }
-    for (const field of Object.keys(priorFields)) {
-      if (!(field in profile)) ops.push({ op: "unset", path: ["providers", route, field] });
-    }
+    ops.push(...profileOps(['providers', route], previous, profile));
   }
   for (const route of Object.keys(before)) {
     if (!(route in after)) ops.push({ op: "unset", path: ["providers", route] });
@@ -2903,6 +3172,8 @@ export class ModelPanel extends Widget {
     this.baseProviders = {};      // composition-owned llm-pi-ai profiles
     this.directory = [];          // Host llm.providers entries (official + catalog + declared)
     this.namespaceViews = new Map(); // every settings namespace addressed by the directory
+    this.expandedProvider = null;
+    this.compatStash = new WeakMap(); // owner → incompatible switches held until save/discard
     this.configuredDirectory = new Set(); // configured provider identities in this draft
     this.initialConfiguredDirectory = new Set(); // discard target
     this.externalDrafts = new Map(); // non-pi-ai provider → user-layer profile draft
@@ -2958,15 +3229,18 @@ export class ModelPanel extends Widget {
     }
     this.pendingCredentialCleanups = app.pendingModelCredentialCleanups; // ref → {route, error}
     this.formClickMap = [];    // rendered form line → item, scan result, or cleanup action
-    const listW = Math.max(1, Math.min(26, this.w - 3));
-    this.listView = new ScrollView({ x: this.x + 1, y: this.y + 1, w: listW, h: Math.max(1, this.h - 2), showScrollbar: true });
-    this.formView = new ScrollView({ x: this.x + listW + 1, y: this.y + 1, w: Math.max(1, this.w - listW - 2), h: Math.max(1, this.h - 2), showScrollbar: true });
+    this.listView = new ScrollView();
+    this.formView = new ScrollView();
+    this.relayout(this.x, this.y, this.w, this.h);
   }
   relayout(x, y, w, h) {
+    const resized = this.w !== w || this.h !== h;
     this.x = x; this.y = y; this.w = Math.max(1, w); this.h = Math.max(1, h);
-    const listW = Math.max(1, Math.min(26, this.w - 3));
-    this.listView.x = x + 1; this.listView.y = y + 1; this.listView.w = listW; this.listView.h = Math.max(1, this.h - 2);
-    this.formView.x = x + listW + 1; this.formView.y = y + 1; this.formView.w = Math.max(1, this.w - listW - 2); this.formView.h = Math.max(1, this.h - 2);
+    const listW = Math.max(1, Math.min(26, Math.floor(this.w / 3)));
+    const body = { y: y + 1, h: Math.max(1, this.h - 2) };
+    Object.assign(this.listView, body, { x, w: listW });
+    Object.assign(this.formView, body, { x: x + listW + 1, w: Math.max(1, this.w - listW - 1) });
+    if (resized && this.loaded) this.#rebuild();
   }
   async load() {
     if (this.loaded && this.#dirty()) {
@@ -2992,10 +3266,11 @@ export class ModelPanel extends Widget {
       const ns = this.namespaceViews.get("llm-pi-ai");
       const hasLayerView = ns && (Object.hasOwn(ns, "user") || Object.hasOwn(ns, "base"));
       const configured = hasLayerView ? ns.user?.providers : ns?.value?.providers;
-      this.providers = { ...(configured ?? {}) };
+      this.providers = cloneConfig(configured ?? {});
+      this.compatStash = new WeakMap();
       this.resolvedProviders = { ...(ns?.value?.providers ?? this.providers) };
       this.baseProviders = { ...(ns?.base?.providers ?? {}) };
-      this.inheritedProviders = Object.fromEntries(Object.entries(this.resolvedProviders).map(([route, profile]) => [
+      this.inheritedProviders = Object.fromEntries(Object.entries({ ...this.baseProviders, ...this.resolvedProviders }).map(([route, profile]) => [
         route,
         mergeConfig(withoutOwned(profile, this.providers[route]), this.baseProviders[route]),
       ]));
@@ -3256,12 +3531,97 @@ export class ModelPanel extends Widget {
       delete this.providers[route];
     }
   }
+  #fields(route, model = false) {
+    const ns = this.#namespace(route);
+    const path = this.#entry(route)?.settingsPath ?? ['providers', route];
+    return providerFields(this.namespaceViews.get(ns)?.schema, model ? [...path, 'models', 0] : path);
+  }
+  #protocols(route) {
+    const values = this.#fields(route)?.get('api')?.values;
+    return values?.length ? values : API_PROTOCOLS;
+  }
+  #storedProfile(route) {
+    return this.externalHostSnapshots.has(route) ? JSON.parse(this.externalHostSnapshots.get(route)) : JSON.parse(this.hostSnapshot)[route];
+  }
   #stripCompat(route) {
     const profile = this.#draftProfile(route);
-    delete profile.compat;
-    if (this.#models(route).some((model) => model.compat !== undefined)) {
-      for (const model of this.#models(route, { mutable: true })) delete model.compat;
+    const inherited = this.externalInherited.get(route) ?? this.inheritedProviders[route];
+    if (profile.api && profile.api === inherited?.api && !this.#storedProfile(route)?.api) delete profile.api;
+    const api = this.#profile(route).api, fields = this.#fields(route);
+    const unsupported = key => !supportsCompat(api, key, fields);
+    // Keep inactive fields out of the draft (the Host rejects them) without
+    // losing them if Tab passes through a protocol or the user switches back.
+    const prune = owner => {
+      const saved = this.compatStash.get(owner) ?? new Map();
+      for (const [key, value] of saved) if (!unsupported(key)) {
+        (owner.compat ??= {})[key] = value;
+        saved.delete(key);
+      }
+      for (const key of Object.keys(owner.compat ?? {})) if (unsupported(key)) {
+        saved.set(key, owner.compat[key]);
+        delete owner.compat[key];
+      }
+      if (saved.size) this.compatStash.set(owner, saved);
+      else this.compatStash.delete(owner);
+      if (owner.compat && !Object.keys(owner.compat).length) delete owner.compat;
+    };
+    prune(profile);
+    if (this.#models(route).some(m => this.compatStash.has(m) || Object.keys(m.compat ?? {}).some(unsupported))) {
+      for (const model of this.#models(route, { mutable: true })) prune(model);
+      this.#pruneInheritedModels(route);
     }
+    this.#pruneEmptyDraft(route);
+  }
+  #pruneInheritedModels(route) {
+    const draft = this.externalDrafts.get(route) ?? this.providers[route];
+    const original = this.#storedProfile(route);
+    const inherited = this.externalInherited.get(route) ?? this.inheritedProviders[route];
+    if (!original?.models && draft?.models && JSON.stringify(draft.models) === JSON.stringify(inherited?.models)) delete draft.models;
+  }
+  #optionRows(route, profile, { advanced = false, mi } = {}) {
+    const model = mi !== undefined;
+    const fields = this.#fields(route, model);
+    if (!fields && (advanced || this.#namespace(route) !== 'llm-pi-ai')) return [];
+    if (model && (!profile.api || (!fields && this.#fields(route)))) return [];
+    const draft = model ? profile.models[mi] : this.externalDrafts.get(route) ?? this.providers[route];
+    const options = advanced ? [...advancedOptions(fields, profile), ...compatOptions(profile.api, fields)] : CACHE_OPTIONS;
+    const rows = [];
+    for (const option of options) {
+      const { key, label, apis, hint } = option;
+      if (model && !key.startsWith('compat.')) continue;
+      if (fields && !fields.has(key)) continue;
+      if (!fields && key === 'compat.promptCacheKeyMode' && this.app.api.current === false) continue;
+      if (apis && profile.api && !apis.includes(profile.api)) continue;
+      const path = key.split('.');
+      const stored = configAt(draft, path);
+      const effective = configAt(profile, path) ?? fields?.get(key)?.meta?.default;
+      const format = v => v === true ? '开启' : v === false ? '关闭' : inlineLabel(v);
+      const value = stored === undefined ? (effective === undefined ? '继承' : `继承 (${format(effective)})`) : format(stored);
+      const note = key.startsWith('compat.') && !advanced && profile.cacheRetention === 'none'
+        ? '已关闭缓存，本项不生效' : hint;
+      const row = { key: model ? `model.${mi}.${key}` : key, label: model ? `  ${label}` : label, note, value, option, mi, stored };
+      if (option.numeric) rows.push({ ...row, kind: 'field' });
+      else {
+        const schemaValues = fields?.get(key)?.values;
+        const values = schemaValues?.length ? option.values.filter(v => schemaValues.includes(v)) : option.values;
+        if (values.length) rows.push({ ...row, kind: 'choice', cacheOption: !advanced, cycle: [undefined, ...values] });
+      }
+    }
+    return rows;
+  }
+  #updateOption(route, item, next) {
+    const draft = item.mi === undefined ? this.#draftProfile(route) : this.#models(route, { mutable: true })[item.mi];
+    const path = item.option.key.split('.');
+    if (next === undefined) unsetConfigAt(draft, path);
+    else {
+      if (path[0] === 'retryPolicy') {
+        const mode = this.#profile(route).retryPolicy?.mode ?? 'normal';
+        (draft.retryPolicy ??= {}).mode ??= mode;
+      }
+      setConfigAt(draft, path, next);
+    }
+    if (item.mi !== undefined) this.#pruneInheritedModels(route);
+    this.#pruneEmptyDraft(route);
   }
   #formRows() {
     const route = this.#route();
@@ -3279,14 +3639,16 @@ export class ModelPanel extends Widget {
     // schema's union), so here Tab cycles the options in the form and Enter
     // opens an edit buffer with every candidate shown as an autocomplete hint
     const api = p.api ?? "";
+    const fields = this.#fields(route);
+    const protocols = this.#protocols(route);
     if (ownsIdentity) {
       items.push({
         kind: "field", key: "api", label: "协议 api", value: api,
-        cycle: API_PROTOCOLS.includes(api) ? API_PROTOCOLS : ["", ...(api ? [api] : []), ...API_PROTOCOLS],
-        completions: API_PROTOCOLS, note: "Tab 切换",
+        cycle: protocols.includes(api) ? protocols : ["", ...(api ? [api] : []), ...protocols],
+        completions: protocols, note: "Tab 切换",
       });
     }
-    items.push({ kind: "field", key: "baseURL", label: "baseURL", value: p.baseURL ?? "", note: officialDeepSeek ? "留空=https://api.deepseek.com" : catalogRoute ? "留空=提供方默认" : undefined });
+    items.push({ kind: "field", key: "baseURL", label: "baseURL", value: p.baseURL && !safeEndpoint(p.baseURL) ? '（已隐藏特殊地址）' : p.baseURL ?? "", note: officialDeepSeek ? "留空=https://api.deepseek.com" : catalogRoute ? "留空=提供方默认" : undefined });
     if (ownsIdentity) {
       items.push({ kind: "field", key: "reasoning", label: "默认思考强度", value: p.reasoning ?? "", cycle: ["", ...THINKING_LEVELS], completions: THINKING_LEVELS, note: "留空=模型默认 · Tab 切换" });
       items.push({ kind: "field", key: "defaultContextWindow", label: "默认上下文", value: p.defaultContextWindow ?? "", numeric: true });
@@ -3296,10 +3658,10 @@ export class ModelPanel extends Widget {
         items.push({ kind: "choice", key: `defaultInput.${modality}`, label: `默认输入 ${modality}`, value: (p.defaultInput ?? DEFAULT_INPUT_MODALITIES).includes(modality) ? "✓" : "·" });
       }
       if (api === "openai-completions") {
-        items.push({ kind: "field", key: "compat.thinkingFormat", label: "compat.thinkingFormat", value: p.compat?.thinkingFormat ?? "", completions: THINKING_FORMATS, note: "可选 · Tab 补全" });
-        items.push({ kind: "field", key: "compat.supportsReasoningEffort", label: "compat.supportsReasoningEffort", value: p.compat?.supportsReasoningEffort == null ? "" : String(p.compat.supportsReasoningEffort), completions: ["true", "false"], note: "可选 · true/false" });
+        items.push(...this.#thinkingRows(fields, p));
       }
     }
+    items.push(...this.#optionRows(route, p));
     // the api key: web-synced handling — the stored value is NEVER shown
     // (credentials.describe is structurally value-free), only its status dot;
     // Enter opens a masked, always-empty editor. The typed value remains a
@@ -3313,7 +3675,27 @@ export class ModelPanel extends Widget {
     const names = models.slice(0, 5).map((m) => inlineLabel(m.id || "（未命名）")).join(" · ");
     const inheritedCatalog = models.length === 0 && (officialDeepSeek || catalogRoute);
     items.push({ kind: "button", label: "模型管理", sub: inheritedCatalog ? "使用 Host 内置模型目录" : names + (models.length > 5 ? " · …" : ""), action: () => this.#openModels() });
+    const advanced = this.#optionRows(route, p, { advanced: true });
+    const headers = fields?.get('headers')?.type === 'dict';
+    if (advanced.length || headers) {
+      const open = this.expandedProvider === route;
+      items.push({ kind: 'button', label: `${open ? '▾' : '▸'} 高级设置`, action: () => {
+        this.expandedProvider = open ? null : route;
+        this.#rebuild();
+      } });
+      if (open) {
+        if (headers) items.push({ kind: 'button', key: 'headers', label: `公开请求头 (${publicHeaders(p.headers).length}) · 仅写入…`, action: () => this.#editHeader(route) });
+        items.push(...advanced);
+      }
+    }
+    items.push({ kind: 'button', label: '本地校验（不联网）', action: () => {
+      const issue = this.#issue(route);
+      this.app.toast(issue ? `校验失败: ${issue}` : '本地校验通过，最终以 Host 保存结果为准');
+    } });
     items.push({ kind: "button", label: "💾 保存配置", action: () => this.#save() });
+    if (ownsIdentity && this.#namespace(route) === 'llm-pi-ai' && !this.draftRoute) {
+      items.push({ kind: 'button', label: '复制为自定义供应商（不含凭据和请求头）', action: () => this.#copy(route) });
+    }
     const externalUserConfig = !officialDeepSeek && this.externalUserConfigured.has(route);
     if (externalUserConfig) {
       items.push({ kind: "button", label: "🗑 取消配置提供方", action: () => this.#unconfigureExternalProvider() });
@@ -3321,6 +3703,18 @@ export class ModelPanel extends Widget {
       items.push({ kind: "button", label: catalogRoute ? "🗑 取消配置提供方" : "🗑 删除供应商", action: () => this.#deleteProvider() });
     }
     return items;
+  }
+  #thinkingRows(fields, profile, mi) {
+    const rows = [], prefix = mi === undefined ? '' : `model.${mi}.`, indent = mi === undefined ? '' : '  ';
+    for (const name of ['thinkingFormat', 'supportsReasoningEffort']) {
+      const key = `compat.${name}`;
+      if (fields && !fields.has(key)) continue;
+      const formats = fields?.get(key)?.values;
+      const boolean = name === 'supportsReasoningEffort';
+      const completions = boolean ? ['true', 'false'] : formats?.length ? formats : THINKING_FORMATS;
+      rows.push({ kind: 'field', key: prefix + key, label: indent + key, value: String(profile.compat?.[name] ?? ''), completions, note: boolean ? '可选 · true/false' : '可选 · Tab 补全' });
+    }
+    return rows;
   }
   /** The 模型管理 sub-buffer: scan first, then the model-info form rows. */
   #subItems() {
@@ -3332,7 +3726,7 @@ export class ModelPanel extends Widget {
     const catalogRoute = entry?.settingsNs === "llm-pi-ai" && entry.declared !== true;
     const items = [];
     if (!officialDeepSeek) items.push({ kind: "button", label: "🔄 自动发现可用模型", action: () => this.#scan() });
-    if ((officialDeepSeek || catalogRoute) && Object.hasOwn(this.#draftProfile(route), "models")) {
+    if ((officialDeepSeek || catalogRoute) && Object.hasOwn(this.externalDrafts.get(route) ?? this.providers[route] ?? {}, "models")) {
       items.push({ kind: "button", label: "↺ 恢复 Host 内置模型目录", action: () => this.#resetModels() });
     }
     const models = p.models ?? [];
@@ -3360,10 +3754,10 @@ export class ModelPanel extends Widget {
             for (const modality of INPUT_MODALITIES) items.push({ kind: "choice", key: `model.${mi}.input.${modality}`, label: `    ${modality}`, value: m.input.includes(modality) ? "✓" : "·", cycle: ["✓", "·"] });
           }
           if (p.api === "openai-completions") {
-            items.push({ kind: "field", key: `model.${mi}.compat.thinkingFormat`, label: "  compat.thinkingFormat", value: m.compat?.thinkingFormat ?? "", completions: THINKING_FORMATS, note: "可选 · Tab 补全" });
-            items.push({ kind: "field", key: `model.${mi}.compat.supportsReasoningEffort`, label: "  compat.supportsReasoningEffort", value: m.compat?.supportsReasoningEffort == null ? "" : String(m.compat.supportsReasoningEffort), completions: ["true", "false"], note: "可选 · true/false" });
+            items.push(...this.#thinkingRows(this.#fields(route, true), m, mi));
           }
         }
+        items.push(...this.#optionRows(route, p, { mi }));
       }
     }
     items.push({ kind: "button", label: "＋ 添加模型", action: () => this.#addModel() });
@@ -3381,19 +3775,22 @@ export class ModelPanel extends Widget {
     // left list: the cursor is ALWAYS visible (● on the selected provider),
     // and the row being edited shows ✎ — the mode only changes the color.
     const listLines = [];
+    this.providerTitle = '';
     for (let i = 0; i < this.routes.length; i++) {
       const r = this.routes[i];
       const p = this.#profile(r);
       const entry = this.#entry(r);
       const cur = i === this.sel;
       const editing = cur && this.mode === "form";
+      const name = inlineLabel(p.displayName || entry?.displayName || r);
+      if (cur) this.providerTitle = name;
       listLines.push([{
-        t: ` ${cur ? "●" : " "} ${truncate(inlineLabel(p.displayName || entry?.displayName || r), 18)}${editing ? " ✎" : ""}`,
-        fg: cur ? T.SELFG : T.TXT, bg: cur ? (editing ? T.MENUSEL : T.SELBG) : T.BG2, bold: cur,
+        t: ` ${cur ? "●" : " "} ${truncate(name, 18)}${editing ? " ✎" : ""}`,
+        fg: cur ? (editing ? T.ACCENT : T.SELFG) : T.TXT, bold: cur,
       }]);
     }
     const addCur = this.sel === this.routes.length;
-    listLines.push([{ t: ` ${addCur ? "●" : " "} ＋ 添加供应商`, fg: addCur ? T.SELFG : T.ACCENT, bg: addCur ? T.MENUSEL : T.BG2, bold: true }]);
+    listLines.push([{ t: ` ${addCur ? "●" : " "} ＋ 添加供应商`, fg: addCur && !this.addMode ? T.SELFG : T.ACCENT, bold: true }]);
     this.listView.setLines(listLines);
     this.listView.scrollY = Math.max(0, Math.min(this.listView.maxScroll(), this.sel < this.listView.scrollY ? this.sel : this.sel >= this.listView.scrollY + this.listView.h ? this.sel - this.listView.h + 1 : this.listView.scrollY));
 
@@ -3403,6 +3800,7 @@ export class ModelPanel extends Widget {
     const route = this.#route();
     const formLines = [];
     this.formClickMap = [];
+    this.formHighlight = null;
     const pushForm = (line, target = null) => {
       formLines.push(line);
       this.formClickMap.push(target);
@@ -3435,49 +3833,44 @@ export class ModelPanel extends Widget {
         pushForm([{ t: `        模型/协议/默认端点由 Host 提供 · 密钥 ${credentialRef}`, fg: K.FAINT }]);
       }
       pushForm([{ t: "" }]);
-      const addStartLine = formLines.length;
       for (let i = 0; i < this.addItems.length; i++) {
         const item = this.addItems[i], cur = i === this.addCursor;
         const meta = item.custom ? "手动填写端点/协议/模型" : item.entry.settingsNs === "llm-deepseek" ? "官方" : "内置目录";
-        pushForm([{ t: `  ${cur ? "▸" : " "} ${truncate(inlineLabel(item.label), 30)}  [${meta}]`, fg: cur ? T.SELFG : item.custom ? K.ACCENT : T.TXT, bg: cur ? T.MENUSEL : T.BG2, bold: cur }], { type: "add", index: i });
+        if (cur) this.formHighlight = formLines.length;
+        pushForm([{ t: `  ${cur ? "▸" : " "} ${truncate(inlineLabel(item.label), 30)}  [${meta}]`, fg: cur ? T.SELFG : item.custom ? K.ACCENT : T.TXT, bold: cur }], { type: "add", index: i });
       }
       this.formItems = [];
-      const cursorLine = addStartLine + this.addCursor;
-      if (cursorLine < this.formView.scrollY) this.formView.scrollY = cursorLine;
-      else if (cursorLine >= this.formView.scrollY + this.formView.h) this.formView.scrollY = Math.max(0, cursorLine - this.formView.h + 1);
     } else if (route == null) {
       pushForm([{ t: "  左侧 ↑/↓ 选择供应商,Enter 打开编辑", fg: K.FAINT }]);
       pushForm([{ t: "  “＋ 添加供应商”先显示 Host 官方/内置目录，末项为自定义提供方", fg: K.FAINT }]);
-      pushForm([{ t: "  高级字段(modelOverrides/headers/重试/超时/transport)在 设置 中编辑", fg: K.FAINT }]);
+      pushForm([{ t: "  高级设置按 Host 支持显示传输、重试、图片和兼容选项", fg: K.FAINT }]);
       pushForm([{ t: "  Esc 退出供应商配置", fg: K.FAINT }]);
       this.formItems = [];
     } else if (this.scanMode) {
-      pushForm([{ t: `  扫描 ${truncate(inlineLabel(this.#profile(route).baseURL), 44)} — 空格勾选,Enter 添加,↑/↓ 移动`, fg: K.ACCENT, bold: true }]);
+      pushForm([{ t: `  扫描 ${truncate(inlineLabel(route), 44)} — 空格勾选,Enter 添加,↑/↓ 移动`, fg: K.ACCENT, bold: true }]);
       if (this.scanning) pushForm([{ t: "  扫描中…", fg: K.WARN }]);
-      let cursorLine = null;
       for (let i = 0; i < this.scanItems.length; i++) {
         const m = this.scanItems[i];
         const on = this.scanSel.has(m.id);
         const cur = i === this.scanCursor;
-        if (cur) cursorLine = formLines.length;
-        pushForm([{ t: `  ${cur ? "▸" : " "} [${on ? "x" : " "}] ${truncate(inlineLabel(m.id), this.formView.w - 10)}`, fg: on ? K.OK : cur ? T.TXT : K.DIM, bg: cur ? T.MENUSEL : T.BG2 }], { type: "scan", index: i });
+        if (cur) this.formHighlight = formLines.length;
+        pushForm([{ t: `  ${cur ? "▸" : " "} [${on ? "x" : " "}] ${truncate(inlineLabel(m.id), this.formView.w - 10)}`, fg: cur ? T.SELFG : on ? K.OK : K.DIM }], { type: "scan", index: i });
       }
       pushForm([{ t: "  Enter 添加选中 · Esc 取消扫描", fg: K.FAINT }]);
       this.formItems = [];
-      if (cursorLine != null && cursorLine < this.formView.scrollY) this.formView.scrollY = cursorLine;
-      else if (cursorLine != null && cursorLine >= this.formView.scrollY + this.formView.h) this.formView.scrollY = Math.max(0, cursorLine - this.formView.h + 1);
     } else {
       const isSub = this.sub != null;
       const items = isSub ? this.#subItems() : this.#formRows();
       if (isSub) this.subItems = items;
       else this.formItems = items;
       const w = Math.max(30, this.formView.w - 4);
-      const cursor = isSub ? this.sub.cursor : this.formIdx;
-      let cursorLine = null;
+      const cursor = Math.max(0, Math.min(items.length - 1, isSub ? this.sub.cursor : this.formIdx));
+      if (isSub) this.sub.cursor = cursor;
+      else this.formIdx = cursor;
       if (isSub) pushForm([{ t: `  模型管理 — ${truncate(inlineLabel(this.#profile(route).displayName || route), 30)}  (Esc 返回)`, fg: K.ACCENT, bold: true }]);
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
-        const cur = i === cursor;
+        const cur = (isSub || this.mode === 'form') && i === cursor;
         let t;
         if (it.kind === "field" || it.kind === "choice") {
           const v = it.value === "" || it.value == null ? "（空）" : inlineLabel(it.value);
@@ -3496,30 +3889,49 @@ export class ModelPanel extends Widget {
         } else {
           t = ` ${cur ? "▸" : " "} ${it.label}`;
         }
-        if (cur) cursorLine = formLines.length;
-        pushForm([{ t: truncate(t, w), fg: cur ? T.SELFG : T.TXT, bg: cur ? T.MENUSEL : T.BG2 }], { type: "item", index: i, sub: isSub });
+        if (cur) this.formHighlight = formLines.length;
+        pushForm([{ t: truncate(t, w), fg: cur ? T.SELFG : T.TXT }], { type: "item", index: i, sub: isSub });
         // the 模型管理 preview: an indented, non-focusable summary line
         if (!isSub && it.kind === "button" && it.sub) {
-          pushForm([{ t: `       ${truncate(it.sub, w - 8)}`, fg: K.FAINT, bg: T.BG2 }]);
+          pushForm([{ t: `       ${truncate(it.sub, w - 8)}`, fg: K.DIM }]);
         }
       }
       pushForm([{ t: isSub
         ? "  ↑/↓ 移动 · Enter 编辑或执行 · Esc 返回供应商"
         : "  ↑/↓ 移动 · → 进入选项 · ← 返回列表 · Enter 编辑或执行 · Tab 切换选项 · Esc 返回列表", fg: K.FAINT }]);
-      if (cursorLine != null && cursorLine < this.formView.scrollY) this.formView.scrollY = cursorLine;
-      else if (cursorLine != null && cursorLine >= this.formView.scrollY + this.formView.h) this.formView.scrollY = Math.max(0, cursorLine - this.formView.h + 1);
     }
     if (!this.writable) pushForm([{ t: "  模型配置只读 · 可浏览、发现模型和切换当前会话模型", fg: K.WARN }]);
     this.formView.setLines(formLines);
+    const cursorLine = this.formHighlight;
+    if (cursorLine == null) this.formView.scrollY = 0;
+    else if (cursorLine < this.formView.scrollY) this.formView.scrollY = cursorLine;
+    else if (cursorLine >= this.formView.scrollY + this.formView.h) this.formView.scrollY = cursorLine - this.formView.h + 1;
     this.formView.scrollY = Math.max(0, Math.min(this.formView.scrollY, this.formView.maxScroll()));
   }
   render(screen) {
-    screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", {});
-    const mid = this.formView.x - 1;
-    screen.vline(mid, this.y, this.y + this.h - 1, "│", { fg: T.BORDER });
-    screen.text(this.x + 1, this.y, " 模型供应商", { fg: K.DIM });
-    this.listView.render(screen);
-    this.formView.render(screen);
+    // Paint surfaces before glyphs. ScrollView's transparent text preserves
+    // the same background under labels, wide characters and trailing space.
+    const { listView: list, formView: form } = this;
+    const bottom = this.y + this.h - 1;
+    const right = this.x + this.w - 1;
+    const mid = form.x - 1;
+    screen.fillRect(this.x, this.y, mid - 1, bottom, ' ', { bg: T.BG2 });
+    if (mid > right) return;
+    screen.vline(mid, this.y, bottom, '│', { fg: T.BORDER, bg: T.BG2 });
+    screen.fillRect(form.x, this.y, right, bottom, ' ', { bg: T.BG });
+    const editing = this.mode === 'form' || this.addMode;
+    screen.text(list.x, this.y, truncate(' 模型供应商', list.w), { fg: editing ? T.DIM : T.ACCENT, attrs: 1 });
+    if (form.x > right || this.h < 2) return;
+    const title = this.addMode ? '添加供应商' : `${this.#dirty() ? '● 待保存 · ' : ''}供应商配置${this.providerTitle ? ` · ${this.providerTitle}` : ''}`;
+    screen.text(form.x, this.y, truncate(`  ${title}`, form.w), { fg: editing ? T.ACCENT : T.DIM, attrs: 1 });
+    const highlight = (view, line, bg) => {
+      if (line == null || line < view.scrollY || line >= view.scrollY + view.h) return;
+      screen.hline(view.x, view.x + view.w - 1, view.y + line - view.scrollY, ' ', { bg });
+    };
+    if (list.lines.length) highlight(list, this.sel, editing ? T.PANEL : T.SELBG);
+    highlight(form, this.formHighlight, T.MENUSEL);
+    list.render(screen);
+    form.render(screen);
   }
   #startEdit(label, value, commit, completions) {
     // a REAL standalone edit buffer in the middle of the window: own caret,
@@ -3626,10 +4038,69 @@ export class ModelPanel extends Widget {
     this.#rebuild();
     this.app.redraw();
   }
-  #addCustomProvider() {
+  #editHeader(route) {
+    const popup = new EditPopup(this.app, {
+      title: '公开请求头（明文保存，禁止凭据）', masked: true, value: '',
+      statusHint: 'X-Title / HTTP-Referer / X-OpenRouter-Title / OpenAI-Organization / OpenAI-Project / Anthropic-Beta / OpenAI-Beta',
+      placeholder: '例如 X-Title: Client · 只填 X-Title: 恢复继承',
+      onCommit: text => {
+        if (!text) return;
+        let header;
+        try { header = parseHeader(text); } catch (e) { this.app.toast(e.message); return; }
+        const draft = this.#draftProfile(route);
+        const name = publicHeaders(this.#profile(route).headers).find(k => k.toLowerCase() === header.key) ?? header.key;
+        if (header.value) (draft.headers ??= {})[name] = header.value;
+        else unsetConfigAt(draft, ['headers', name]);
+        this.#pruneEmptyDraft(route);
+        this.app.toast(`${name} 已更新，请保存配置`);
+        this.#rebuild(); this.app.redraw();
+      },
+    });
+    this.app.overlay = popup; this.app.focus(popup.input);
+  }
+  #issue(route) {
+    const profile = this.#profile(route);
+    const declared = this.#entry(route)?.declared === true || this.draftRoute === route;
+    if (!route.trim()) return '供应商路由名不能为空';
+    if (this.draftRoute === route && !ROUTE_PATTERN.test(route)) return '新供应商路由名格式无效';
+    if (profile.displayName !== undefined && !String(profile.displayName).trim()) return '显示名不能为空';
+    if (profile.baseURL !== undefined && !String(profile.baseURL).trim()) return 'baseURL 不能为空';
+    const stored = this.#storedProfile(route);
+    if (profile.baseURL && profile.baseURL !== stored?.baseURL && !safeEndpoint(profile.baseURL)) return '地址需使用不含凭据、参数或片段的 HTTP(S) URL';
+    if (profile.apiKeyEnv !== undefined && !KEY_REF_OK.test(profile.apiKeyEnv)) return '密钥引用无效';
+    if (profile.api && !this.#protocols(route).includes(profile.api) && this.#fields(route)?.get('api')?.values.length) return 'Host 不支持此协议';
+    if (declared && !profile.api) return '自定义提供方必须选择 API 协议';
+    if (declared && !String(profile.baseURL ?? '').trim()) return '自定义提供方必须填写 baseURL';
+    if (declared && !profile.models?.length) return '自定义提供方至少需要一个模型';
+    for (const model of profile.models ?? []) {
+      if (!String(model.id ?? '').trim()) return '有未填写 id 的模型';
+      if (model.reasoningEfforts) {
+        const levels = Object.entries(model.reasoningEfforts).filter(([level]) => level !== 'off');
+        if (levels.some(([, wire]) => typeof wire !== 'string' || wire.length === 0)) return '非 off 思考强度必须填写 wire 值';
+        if (!levels.length) return '自定义思考能力至少需要一种非 off 强度';
+      }
+    }
+    return providerIssue(profile, this.#fields(route));
+  }
+  #copy(route) {
+    if (this.#dirty()) { this.app.toast('请先保存或放弃当前修改'); return; }
+    const p = this.#profile(route);
+    // Copy only known public capabilities. Do not carry the endpoint, headers,
+    // credential references, plugin-specific metadata or arbitrary templates.
+    const copy = {};
+    for (const key of ['api', 'defaultInput', 'reasoning', 'defaultContextWindow', 'defaultMaxTokens', 'cacheRetention', 'transport', 'timeoutMs', 'websocketConnectTimeoutMs', 'streamIdleTimeoutMs', 'maxRequestImages', 'maxRequestImageBytes', 'imageOffloadCountQuantum', 'requestImageBudgetCount', 'requestImagePixelBudget', 'requestImageMaxDimension', 'requestImageMaxBytes']) {
+      if (p[key] != null) copy[key] = p[key];
+    }
+    const capabilities = owner => Object.fromEntries(Object.entries(owner.compat ?? {}).filter(([key, value]) => typeof value === 'boolean' || ['thinkingFormat', 'promptCacheKeyMode', 'cacheControlFormat'].includes(key)));
+    if (p.compat) copy.compat = capabilities(p);
+    copy.models = (p.models ?? []).map(({ id, name, contextWindow, maxTokens, input, reasoningEfforts, compat }) => ({ id, name, contextWindow, maxTokens, input, reasoningEfforts, ...(compat ? { compat: capabilities({ compat }) } : {}) }));
+    this.#addCustomProvider(cloneConfig(copy));
+    this.app.toast('已复制模型与能力，请填写新地址和密钥');
+  }
+  #addCustomProvider(template = {}) {
     let name = "new-provider", i = 2;
-    while (this.routes.includes(name) || this.#cleanupRouteReserved(name) || this.pendingCredentialCleanups.has(deriveKeyRef(name))) name = `new-provider-${i++}`;
-    this.providers[name] = { api: "openai-completions", defaultInput: [...DEFAULT_INPUT_MODALITIES], models: [] };
+    while (this.routes.includes(name) || this.#entry(name) || this.#cleanupRouteReserved(name) || this.pendingCredentialCleanups.has(deriveKeyRef(name))) name = `new-provider-${i++}`;
+    this.providers[name] = { api: this.#protocols(name)[0], defaultInput: [...DEFAULT_INPUT_MODALITIES], models: [], ...template };
     this.configuredDirectory.add(name);
     this.draftRoute = name;
     this.addMode = false;
@@ -3696,14 +4167,23 @@ export class ModelPanel extends Widget {
     const route = this.#route();
     const effective = this.#profile(route);
     const settingsMutation = it.kind === "field" || it.kind === "choice" || it.kind === "key"
-      || (it.kind === "button" && /保存配置|删除供应商|取消配置提供方|添加模型|删除选中模型|恢复 Host 内置模型目录|清除 API 密钥/.test(it.label));
+      || (it.kind === "button" && /保存配置|删除供应商|取消配置提供方|添加模型|删除选中模型|恢复 Host 内置模型目录|清除 API 密钥|复制为自定义|公开请求头/.test(it.label));
     if (!this.writable && settingsMutation) { this.app.toast("模型配置为只读"); return; }
     if (it.kind === "field") {
+      if (it.option) {
+        this.#startEdit(it.label, it.stored ?? '', text => {
+          let value;
+          try { value = optionNumber(text, it.option); } catch (e) { this.app.toast(e.message); return; }
+          if (value !== it.stored) this.#updateOption(route, it, value);
+        });
+        return;
+      }
       // Enter always opens the standalone edit buffer; Tab (handled in onKey)
       // cycles a field that declares cycle options, and the buffer itself
       // offers every completion as an autocomplete hint
       this.#startEdit(it.label, it.value, (text) => {
-        if (it.key === "api" && text.trim() && !API_PROTOCOLS.includes(text.trim())) { this.app.toast(`协议 ${text.trim()} 不受支持`); return; }
+        if (it.key === "api" && text.trim() && !this.#protocols(route).includes(text.trim())) { this.app.toast('此协议不受支持'); return; }
+        if (it.key === 'baseURL' && text.trim() && text.trim() !== it.value && !safeEndpoint(text.trim())) { this.app.toast('请输入不带凭据、参数或片段的 HTTP(S) 地址'); return; }
         if (it.key === "reasoning" && text.trim() && !THINKING_LEVELS.includes(text.trim())) { this.app.toast(`思考强度 ${text.trim()} 不受支持`); return; }
         if (it.numeric) {
           const candidate = text.trim() === "" ? undefined : Number(text);
@@ -3714,7 +4194,7 @@ export class ModelPanel extends Widget {
         if (it.key === "route") {
           const t = text.trim();
           if (!ROUTE_PATTERN.test(t)) { this.app.toast("路由名须以小写字母开头，只能包含小写字母、数字和单连字符"); return; }
-          if (t !== route && this.routes.includes(t)) { this.app.toast(`路由 ${t} 已存在`); return; }
+          if (t !== route && (this.routes.includes(t) || this.#entry(t))) { this.app.toast(`路由 ${t} 已存在`); return; }
           if (t !== route && (this.#cleanupRouteReserved(t) || this.pendingCredentialCleanups.has(deriveKeyRef(t)))) {
             this.app.toast(`路由 ${t} 的托管密钥仍待处理，请先完成清理`);
             return;
@@ -3761,7 +4241,7 @@ export class ModelPanel extends Widget {
               if (value !== "true" && value !== "false") { this.app.toast("请输入 true 或 false,或留空删除"); return; }
               model.compat[detail] = value === "true";
             } else {
-              if (!THINKING_FORMATS.includes(value)) { this.app.toast("请选择有效的 thinkingFormat"); return; }
+              if (!it.completions.includes(value)) { this.app.toast("请选择有效的 thinkingFormat"); return; }
               model.compat[detail] = value;
             }
             if (Object.keys(model.compat).length === 0) delete model.compat;
@@ -3779,7 +4259,7 @@ export class ModelPanel extends Widget {
             if (value !== "true" && value !== "false") { this.app.toast("请输入 true 或 false,或留空删除"); return; }
             p.compat[field] = value === "true";
           } else {
-            if (!THINKING_FORMATS.includes(value)) { this.app.toast("请选择有效的 thinkingFormat"); return; }
+            if (!it.completions.includes(value)) { this.app.toast("请选择有效的 thinkingFormat"); return; }
             p.compat[field] = value;
           }
           if (Object.keys(p.compat).length === 0) delete p.compat;
@@ -3787,14 +4267,25 @@ export class ModelPanel extends Widget {
           const value = text.trim();
           if (!value) delete p[it.key];
           else p[it.key] = value;
-          if (it.key === "api" && this.#profile(route).api !== "openai-completions") this.#stripCompat(route);
+          if (it.key === "api") this.#stripCompat(route);
         }
         this.#pruneEmptyDraft(route);
       }, it.completions);
       return;
     }
     if (it.kind === "choice") {
-      if (it.key.startsWith("defaultInput.")) {
+      if (it.option) {
+        const next = it.cycle[(it.cycle.indexOf(it.stored) + 1) % it.cycle.length];
+        if (it.key === 'retryPolicy.mode' && next === undefined) {
+          this.#confirmDelete('恢复继承将清除本层重试次数与退避策略，继续？', () => {
+            delete this.#draftProfile(route).retryPolicy;
+            this.#pruneEmptyDraft(route);
+            this.#rebuild(); this.app.redraw();
+          });
+          return;
+        }
+        this.#updateOption(route, it, next);
+      } else if (it.key.startsWith("defaultInput.")) {
         const modality = it.key.slice("defaultInput.".length);
         const set = new Set(effective.defaultInput ?? DEFAULT_INPUT_MODALITIES);
         if (set.has(modality)) {
@@ -3880,9 +4371,17 @@ export class ModelPanel extends Widget {
       this.app.toast(`已切换 ${route}/${m.id}，后续 Agent/Subagent 默认使用此模型`);
     } catch (e) { this.app.toast(`切换失败: ${e.message}`); }
   }
-  async #save({ savePendingKeys = true } = {}) {
+  async #save({ savePendingKeys = true, confirmedStrip = false } = {}) {
     if (!this.writable) { this.app.toast("模型配置为只读"); return false; }
     const route = this.#route();
+    const draft = this.externalDrafts.get(route) ?? this.providers[route];
+    const targets = this.externalDrafts.has(route) ? [draft] : Object.values(this.providers);
+    const hasStashedCompat = targets
+      .some(item => item && [item, ...(item.models ?? [])].some(owner => this.compatStash.has(owner)));
+    if (!confirmedStrip && hasStashedCompat) {
+      this.#confirmDelete('将清除协议不兼容项。取消并切回原协议可恢复。', () => this.#save({ savePendingKeys, confirmedStrip: true }));
+      return false;
+    }
     // Official/non-pi providers own their own settings namespace. Save their
     // minimal profile ops there, then persist the write-only credential using
     // the same two-step posture as the WebUI.
@@ -3894,32 +4393,11 @@ export class ModelPanel extends Widget {
       if (!Object.hasOwn(persisted, route) && Object.keys(profile).length === 0 && !this.pendingProbeKeys.has(route) && !this.materializeRoutes.has(route)) delete this.providers[route];
     }
     for (const [route, profile] of Object.entries(this.providers)) {
-      if (!route.trim()) { this.app.toast("保存失败:供应商路由名不能为空"); return false; }
-      if (this.draftRoute === route && !ROUTE_PATTERN.test(route)) { this.app.toast("保存失败:新供应商路由名格式无效"); return false; }
-      const entry = this.#entry(route);
-      // declared is advisory; absent/unknown must not be guessed as custom.
-      const declared = entry?.declared === true || this.draftRoute === route;
-      if (profile.displayName !== undefined && !String(profile.displayName).trim()) { this.app.toast(`保存失败:${route} 的显示名不能为空`); return false; }
-      if (profile.baseURL !== undefined && !String(profile.baseURL).trim()) { this.app.toast(`保存失败:${route} 的 baseURL 不能为空`); return false; }
-      if (profile.apiKeyEnv !== undefined && !KEY_REF_OK.test(profile.apiKeyEnv)) { this.app.toast(`保存失败:${route} 的密钥引用无效`); return false; }
-      if (profile.api !== undefined && !API_PROTOCOLS.includes(profile.api)) { this.app.toast(`保存失败:${route} 的协议不受支持`); return false; }
-      // Like WebUI's CustomProviderCard, a hand-declared route cannot inherit
-      // these three facts from the installed catalog.
-      if (declared && !API_PROTOCOLS.includes(profile.api)) { this.app.toast(`保存失败:${route} 的自定义提供方必须选择 API 协议`); return false; }
-      if (declared && !String(profile.baseURL ?? "").trim()) { this.app.toast(`保存失败:${route} 的自定义提供方必须填写 baseURL`); return false; }
-      if (declared && (!Array.isArray(profile.models) || profile.models.length === 0)) { this.app.toast(`保存失败:${route} 的自定义提供方至少需要一个模型`); return false; }
-      for (const model of profile.models ?? []) {
-        if (!String(model.id ?? "").trim()) { this.app.toast(`保存失败:${route} 有未填写 id 的模型`); return false; }
-        if (model.reasoningEfforts && model.reasoningEfforts !== false) {
-          const declared = Object.entries(model.reasoningEfforts);
-          if (declared.some(([level, wire]) => level !== "off" && (typeof wire !== "string" || wire.length === 0))) {
-            this.app.toast(`保存失败:${route}/${model.id} 的非 off 思考强度必须填写 wire 值`); return false;
-          }
-          if (!declared.some(([level, wire]) => level !== "off" && typeof wire === "string" && wire.length > 0)) {
-            this.app.toast(`保存失败:${route}/${model.id} 的自定义思考能力至少需要一种非 off 强度`); return false;
-          }
-        }
-      }
+      // Only changed user fields are written, but required fields can come
+      // from a deployment's inherited profile. Never validate unrelated rows.
+      if (JSON.stringify(profile) === JSON.stringify(persisted[route])) continue;
+      const issue = this.#issue(route);
+      if (issue) { this.app.toast(`保存失败:${route} 的${issue}`); return false; }
     }
     let settingsChanged = false;
     const confirmed = JSON.parse(this.savedSnapshot);
@@ -3936,9 +4414,10 @@ export class ModelPanel extends Widget {
         this.draftRoute = null;
         this.materializeRoutes.clear();
         this.hostSnapshot = JSON.stringify(this.providers);
+        for (const target of targets) this.#clearCompatStash(target);
         this.initialConfiguredDirectory = new Set(this.configuredDirectory);
         settingsChanged = true;
-      } catch (e) { this.app.toast(`保存失败: ${e.message}`); return false; }
+      } catch (e) { this.app.toast(`保存失败: ${this.#saveError(e)}`); return false; }
     }
     for (const route of new Set([...Object.keys(confirmed), ...Object.keys(this.providers)])) {
       if (this.pendingProbeKeys.has(route)) continue;
@@ -3958,15 +4437,23 @@ export class ModelPanel extends Widget {
         }
       }
       await this.#refreshKeys();
+      this.#rebuild(); this.app.redraw();
       this.app.toast(settingsChanged
         ? `已保存 ${Object.keys(this.providers).length} 个供应商`
         : savePendingKeys ? "API 密钥已保存" : "配置未变化");
       return true;
     } catch (e) {
       await this.#refreshKeys();
-      this.app.toast(`${settingsChanged ? "供应商已保存；" : ""}API 密钥保存失败: ${e.message}`);
+      this.app.toast(`${settingsChanged ? "供应商已保存；" : ""}API 密钥保存失败，请检查凭据存储权限`);
       return false;
     }
+  }
+  #clearCompatStash(draft) {
+    for (const owner of [draft, ...(draft.models ?? [])]) this.compatStash.delete(owner);
+  }
+  #saveError(error) {
+    if (/revision|conflict/i.test(String(error?.message))) return 'Host 配置版本已更新 (revision conflict)，请重新加载后再试';
+    return '请检查配置和设置写入权限';
   }
   async #saveExternal(route, { savePendingKeys = true } = {}) {
     const entry = this.#entry(route);
@@ -3983,6 +4470,8 @@ export class ModelPanel extends Widget {
     }
     let settingsChanged = false;
     if (JSON.stringify(draft) !== hostSnapshot) {
+      const issue = this.#issue(route);
+      if (issue) { this.app.toast(`保存失败: ${issue}`); return false; }
       try {
         const ops = profileOps(entry.settingsPath, JSON.parse(hostSnapshot), draft);
         if (ops.length > 0) {
@@ -3994,8 +4483,9 @@ export class ModelPanel extends Widget {
           this.revisions.set(entry.settingsNs, res?.revision ?? this.revisions.get(entry.settingsNs) ?? 0);
         }
         this.externalHostSnapshots.set(route, JSON.stringify(draft));
+        this.#clearCompatStash(draft);
         settingsChanged = true;
-      } catch (e) { this.app.toast(`保存失败: ${e.message}`); return false; }
+      } catch (e) { this.app.toast(`保存失败: ${this.#saveError(e)}`); return false; }
     }
     try {
       if (savePendingKeys && this.pendingProbeKeys.has(route)) {
@@ -4005,6 +4495,7 @@ export class ModelPanel extends Widget {
       this.externalSnapshots.set(route, JSON.stringify(draft));
       this.initialConfiguredDirectory.add(route);
       await this.#refreshKeys();
+      this.#rebuild(); this.app.redraw();
       this.app.toast(settingsChanged ? `已保存 ${entry.displayName || route}` : savePendingKeys ? "API 密钥已保存" : "配置未变化");
       return true;
     } catch (e) {
@@ -4012,7 +4503,7 @@ export class ModelPanel extends Widget {
       // the fully successful save point waits for the credential write.
       this.externalSnapshots.set(route, savedSnapshot);
       await this.#refreshKeys();
-      this.app.toast(`${settingsChanged ? "供应商已保存；" : ""}API 密钥保存失败: ${e.message}`);
+      this.app.toast(`${settingsChanged ? "供应商已保存；" : ""}API 密钥保存失败，请检查凭据存储权限`);
       return false;
     }
   }
@@ -4041,7 +4532,7 @@ export class ModelPanel extends Widget {
         }
         this.externalHostSnapshots.set(route, savedSnapshot);
       } catch (e) {
-        this.app.toast(`放弃修改失败: ${e.message}`);
+        this.app.toast(`放弃修改失败: ${this.#saveError(e)}`);
         return false;
       }
     }
@@ -4055,11 +4546,12 @@ export class ModelPanel extends Widget {
         }
         this.hostSnapshot = this.savedSnapshot;
       } catch (e) {
-        this.app.toast(`放弃修改失败: ${e.message}`);
+        this.app.toast(`放弃修改失败: ${this.#saveError(e)}`);
         return false;
       }
     }
     this.providers = JSON.parse(this.savedSnapshot);
+    this.compatStash = new WeakMap();
     // External namespaces are normally credential-only edits; restore their
     // fully successful in-memory save points as well. (A compensated Host
     // rollback is only needed for the legacy pi-ai partial-save path above.)
@@ -4265,11 +4757,22 @@ export class ModelPanel extends Widget {
     const p = this.#profile(route);
     const entry = this.#entry(route);
     const declared = entry?.declared === true || this.draftRoute === route;
-    if (declared && p.api === "anthropic-messages") {
+    if (declared && p.api === "anthropic-messages" && !this.#fields(route)?.get('api')?.values.includes(p.api)) {
       this.app.toast("anthropic-messages 不支持自动列出模型，请手动添加模型 ID");
       return;
     }
     const base = String(p.baseURL ?? "").replace(/\/+$/, "");
+    if (base && !safeEndpoint(base)) { this.app.toast('模型发现需要不含凭据、参数或片段的 HTTP(S) 地址'); return; }
+    // Discovery may attach stored headers and credentials, even if the user
+    // supplied a one-shot draft key. Never redirect those to a draft endpoint.
+    const previous = this.#storedProfile(route);
+    const inherited = this.externalInherited.get(route) ?? this.inheritedProviders[route];
+    const previousBase = String(previous?.baseURL ?? inherited?.baseURL ?? '').replace(/\/+$/, '');
+    if (route !== this.draftRoute && base !== previousBase) {
+      this.app.toast('端点已更改。为保护已存凭据，请先检查并保存新地址再发现模型');
+      return;
+    }
+    const scan = this.scanRequest = Symbol();
     this.scanning = true;
     this.scanMode = true;
     this.scanItems = [];
@@ -4286,6 +4789,7 @@ export class ModelPanel extends Widget {
         ...(base ? { baseURL: base } : {}),
         ...(this.pendingProbeKeys.has(route) ? { apiKey: this.pendingProbeKeys.get(route) } : {}),
       });
+      if (this.scanRequest !== scan || this.#route() !== route) return;
       const seen = new Set();
       this.scanItems = (res?.models ?? []).flatMap((entry) => {
         if (!entry || typeof entry !== "object") return [];
@@ -4303,7 +4807,8 @@ export class ModelPanel extends Widget {
       if (this.scanItems.length === 0) this.app.toast("扫描完成:未发现模型");
       else this.app.toast(`发现 ${this.scanItems.length} 个模型,空格勾选,Enter 添加`);
     } catch (e) {
-      this.app.toast(`扫描失败:${String(e.message ?? e).replace(/^[^:]+:\s*/, "")}`);
+      if (this.scanRequest !== scan || this.#route() !== route) return;
+      this.app.toast(`扫描失败:${discoveryMessage(e)}`);
       this.scanMode = false;
     }
     this.scanning = false;
@@ -4350,7 +4855,7 @@ export class ModelPanel extends Widget {
       return false;
     }
     if (this.scanMode) {
-      if (ev.name === "escape") { this.scanMode = false; this.#rebuild(); return true; }
+      if (ev.name === "escape") { this.scanMode = false; this.scanning = false; this.scanRequest = null; this.#rebuild(); return true; }
       if (ev.name === "up") { this.scanCursor = wrapIndex(this.scanCursor - 1, this.scanItems.length); this.#rebuild(); this.app.redraw(); return true; }
       if (ev.name === "down") { this.scanCursor = wrapIndex(this.scanCursor + 1, this.scanItems.length); this.#rebuild(); this.app.redraw(); return true; }
       if (ev.name === "char" && ev.key === " " && !ev.ctrl) {
@@ -4360,11 +4865,12 @@ export class ModelPanel extends Widget {
         this.app.redraw();
         return true;
       }
-      if (ev.name === "enter") { this.#scanCommit(); return true; }
+      if (ev.name === "enter") { if (!this.scanning) this.#scanCommit(); return true; }
       return false;
     }
     if (this.sub != null) {
       // inside the 模型管理 sub-buffer: ↑/↓ walk its rows; Esc returns
+      if (ev.name === 'tab' && this.subItems[this.sub.cursor]?.kind === 'choice') { this.#activateItem(); return true; }
       if (ev.name === "escape") { this.sub = null; this.#rebuild(); return true; }
       if (ev.name === "up" || (ev.name === "char" && ev.key === "k" && !ev.ctrl)) {
         this.sub.cursor = wrapIndex(this.sub.cursor - 1, this.#subItems().length);
@@ -4414,6 +4920,7 @@ export class ModelPanel extends Widget {
     if (ev.name === "tab" && this.mode === "form" && this.sub == null) {
       const it = this.formItems[this.formIdx];
       if (it?.cycle?.length && !this.writable) { this.app.toast("模型配置为只读"); return true; }
+      if (it?.option) { this.#activateItem(); return true; }
       if (it?.cycle?.length) {
         const cur = String(it.value ?? "");
         const idx = it.cycle.indexOf(cur);
@@ -4421,7 +4928,7 @@ export class ModelPanel extends Widget {
         const profile = this.#draftProfile(this.#route());
         if ((it.key === "api" || it.key === "reasoning") && value === "") delete profile[it.key];
         else profile[it.key] = value;
-        if (it.key === "api" && value !== "openai-completions") this.#stripCompat(this.#route());
+        if (it.key === "api") this.#stripCompat(this.#route());
       } else if (this.formItems.length > 0) {
         this.formIdx = wrapIndex(this.formIdx + 1, this.formItems.length);
       }
@@ -4445,10 +4952,13 @@ export class ModelPanel extends Widget {
     return false;
   }
   onMouse(ev) {
-    if (ev.kind === "wheel-up") { this.formView.scroll(-3); return true; }
-    if (ev.kind === "wheel-down") { this.formView.scroll(3); return true; }
+    if (ev.kind === 'wheel-up' || ev.kind === 'wheel-down') {
+      const view = this.listView.inside(ev.x, ev.y) ? this.listView : this.formView;
+      view.scroll(ev.kind === 'wheel-up' ? -3 : 3);
+      return true;
+    }
     if (ev.kind !== "press" || ev.button !== 0) return false;
-    if (ev.x < this.x + 26) {
+    if (this.listView.inside(ev.x, ev.y)) {
       const idx = ev.y - this.listView.y + this.listView.scrollY;
       if (idx >= 0 && idx <= this.routes.length) {
         // one click = select AND open (same as Enter). Switching away from a
@@ -4571,15 +5081,15 @@ export class SubagentPanel extends Widget {
     this.entries = [];
     this.selIdx = 0;
     this.log = [];
-    const listW = 30;
-    this.list = new ScrollView({ x: this.x + 1, y: this.y + 1, w: listW, h: this.h - 3, showScrollbar: true });
-    this.view = new ScrollView({ x: this.x + listW + 1, y: this.y + 1, w: this.w - listW - 2, h: this.h - 3, showScrollbar: true, autoScroll: true });
-    this.input = new Input({ x: this.x + listW + 1, y: this.y + this.h - 2, w: this.w - listW - 2, h: 1, placeholder: "给选中子代理发消息…（continuable）", onEnter: (v) => this.send(v) });
+    this.list = new ScrollView();
+    this.view = new ScrollView({ autoScroll: true });
+    this.input = new Input({ h: 1, placeholder: '给选中子代理发消息…（continuable）', onEnter: (v) => this.send(v) });
+    this.relayout(this.x, this.y, this.w, this.h);
   }
   relayout(x, y, w, h) {
     this.x = x; this.y = y; this.w = w; this.h = h;
-    const listW = 30;
-    this.list.x = x + 1; this.list.y = y + 1; this.list.w = listW; this.list.h = h - 3;
+    const listW = Math.min(30, Math.floor(w / 3));
+    this.list.x = x; this.list.y = y + 1; this.list.w = listW; this.list.h = h - 3;
     this.view.x = x + listW + 1; this.view.y = y + 1; this.view.w = w - listW - 2; this.view.h = h - 3;
     this.input.x = x + listW + 1; this.input.y = y + h - 2; this.input.w = w - listW - 2;
   }
@@ -4609,10 +5119,12 @@ export class SubagentPanel extends Widget {
         { t: " " + e.mode, fg: K.DIM },
       ]);
     this.list.setLines(lines);
+    this.list.reveal(this.selIdx);
   }
   async selectChild(i) {
     if (i < 0 || i >= this.entries.length) { this.view.setLines([[{ t: "选择左侧子代理查看历史", fg: K.FAINT }]]); this.selIdx = Math.max(0, i); return; }
     this.selIdx = i;
+    this.list.reveal(i);
     const parentId = this.parentId;
     const child = this.entries[i];
     this.view.setLines([[{ t: `加载 ${child.id.slice(0, 8)} 历史…`, fg: K.DIM }]]);
@@ -4685,17 +5197,16 @@ export class SubagentPanel extends Widget {
     } catch (e) { this.app.toast(`中断失败: ${e.message}`); }
   }
   render(screen) {
-    screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", {});
-    const mid = this.x + 30;
-    screen.vline(mid, this.y, this.y + this.h - 1, "│", { fg: T.BORDER });
-    screen.text(this.x + 1, this.y, " 子代理 — 点击选择，x 中断，Esc 返回", { fg: K.DIM });
+    const mid = this.view.x - 1;
+    splitSurface(screen, this, mid, ' 子代理', ' 点击选择 · x 中断 · Esc 返回');
+    this.list.rowBg = i => this.entries.length && i === this.selIdx ? T.MENUSEL : undefined;
     this.list.render(screen);
     this.view.render(screen);
-    screen.hline(this.x + 31, this.x + this.w - 1, this.y + this.h - 2, "─", { fg: 0x3a424c });
+    this.input.bg = T.PANEL;
     this.input.render(screen);
   }
   onMouse(ev) {
-    if (ev.x < this.x + 30) {
+    if (this.list.inside(ev.x, ev.y)) {
       if (ev.kind === "press" && ev.button === 0) {
         const idx = ev.y - this.list.y + this.list.scrollY;
         if (idx >= 0 && idx < this.entries.length) { this.selectChild(idx); return true; }
@@ -4745,13 +5256,17 @@ export class SkillsPanel extends Widget {
     this.app = app;
     this.skills = [];
     this.selIdx = 0;
-    this.list = new ScrollView({ x: this.x + 1, y: this.y + 1, w: 30, h: this.h - 2, showScrollbar: true });
-    this.detail = new ScrollView({ x: this.x + 32, y: this.y + 1, w: this.w - 33, h: this.h - 2, showScrollbar: true });
+    this.list = new ScrollView();
+    this.detail = new ScrollView();
+    this.relayout(this.x, this.y, this.w, this.h);
   }
   relayout(x, y, w, h) {
     this.x = x; this.y = y; this.w = w; this.h = h;
-    this.list.x = x + 1; this.list.y = y + 1; this.list.w = 30; this.list.h = h - 2;
-    this.detail.x = x + 32; this.detail.y = y + 1; this.detail.w = w - 33; this.detail.h = h - 2;
+    const listW = Math.min(30, Math.floor(w / 3));
+    Object.assign(this.list, { x, y: y + 1, w: listW, h: h - 2 });
+    Object.assign(this.detail, { x: x + listW + 1, y: y + 1, w: w - listW - 2, h: h - 2 });
+    if (this.listHeight !== h) this.list.reveal(this.selIdx);
+    this.listHeight = h;
   }
   async load() {
     const sessionId = this.app.currentSession;
@@ -4771,6 +5286,7 @@ export class SkillsPanel extends Widget {
       { t: k.modelInvocable ? "⚡" : "  ", fg: k.modelInvocable ? K.WARN : K.FAINT },
       { t: " " + truncate(k.name, 26), fg: K.TXT, bold: true },
     ]));
+    this.list.reveal(this.selIdx);
     const k = this.skills[this.selIdx];
     if (!k) { this.detail.setLines([[{ t: "（本会话没有可用技能）", fg: K.FAINT }]]); this.app.redraw(); return; }
     const lines = [];
@@ -4787,14 +5303,14 @@ export class SkillsPanel extends Widget {
     this.app.redraw();
   }
   render(screen) {
-    screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", {});
-    screen.vline(this.x + 31, this.y, this.y + this.h - 1, "│", { fg: K.BORDER });
-    screen.text(this.x + 1, this.y, ` 技能 (${this.skills.length}) — 点击查看详情`, { fg: K.DIM });
+    splitSurface(screen, this, this.detail.x - 1, ` 技能 (${this.skills.length})`, ' ↑↓ 选择 · 点击查看详情 · Esc 返回');
+    this.list.rowBg = i => i === this.selIdx ? T.MENUSEL : undefined;
+    this.list.rowFg = i => i === this.selIdx ? T.SELFG : undefined;
     this.list.render(screen);
     this.detail.render(screen);
   }
   onMouse(ev) {
-    if (ev.x < this.x + 31) {
+    if (this.list.inside(ev.x, ev.y)) {
       if (ev.kind === "press" && ev.button === 0) {
         const idx = ev.y - this.list.y + this.list.scrollY;
         if (idx >= 0 && idx < this.skills.length) { this.select(idx); return true; }
@@ -4888,7 +5404,7 @@ export class SubagentPage extends Widget {
   }
   relayout(x, y, w, h) {
     this.x = x; this.y = y; this.w = w; this.h = h;
-    this.view.x = x; this.view.y = y; this.view.w = w; this.view.h = Math.max(1, h - 1);
+    this.view.x = x; this.view.y = y; this.view.w = w; this.view.h = Math.max(0, h - 2);
     this.input.x = x; this.input.y = y + h - 1; this.input.w = w;
   }
   onActivate() { this.ensureLoaded(); }
@@ -4992,7 +5508,7 @@ export class SubagentPage extends Widget {
     screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: T.BG });
     if (this.entries.length === 0 && !this.loading) {
       const msg = this.error ? `子代理加载失败: ${this.error}` : "暂无子代理";
-      screen.text(this.x + 1, this.y + 1, msg, { fg: this.error ? K.ERR : K.FAINT });
+      screen.text(this.x + 1, this.y + 1, truncate(msg, this.w - 2), { fg: this.error ? K.ERR : K.FAINT });
       return;
     }
     // Render rows through the shared ScrollView so scrolling works.
@@ -5000,21 +5516,16 @@ export class SubagentPage extends Widget {
       if (row.kind === "header") return [{ t: row.text, fg: K.ACCENT, bold: true }];
       if (row.kind === "empty") return [{ t: row.text, fg: row.text.startsWith("子代理加载失败") ? K.ERR : K.FAINT }];
       const sel = this.selector[this.sel] === row.index;
-      const fg = row.running ? K.OK : sel ? T.SELFG : K.TXT;
-      const bg = sel ? T.MENUSEL : -1;
-      return [{ t: row.text, fg, bg, bold: sel }];
-    }), { keep: true });
+      const fg = sel ? T.SELFG : row.running ? K.OK : K.TXT;
+      return [{ t: row.text, fg, bold: sel }];
+    }));
+    const selected = this.rows.findIndex(row => row.kind === 'item' && row.index === this.selector[this.sel]);
+    this.view.rowBg = i => i === selected ? T.MENUSEL : undefined;
+    if (this.lastSelection !== selected) this.view.reveal(selected);
+    this.lastSelection = selected;
     this.view.render(screen);
-    // selection highlight is handled above via bg; ensure selected row visible
-    const selIdx = this.selector[this.sel];
-    if (selIdx != null) {
-      const rowPos = this.rows.findIndex((r) => r.kind === "item" && r.index === selIdx);
-      const selLine = this.rows.slice(0, rowPos + 1).filter((r) => r.kind !== "empty").length - 1;
-      if (selLine < this.view.scrollY) this.view.scrollY = selLine;
-      else if (selLine >= this.view.scrollY + this.view.h) this.view.scrollY = selLine - this.view.h + 1;
-    }
     screen.fillRect(this.x, this.y + this.h - 2, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: this.inputMode ? T.BG2 : T.BG });
-    screen.text(this.x + 1, this.y + this.h - 2, " ↑↓ 选择 · Enter 详情 · r 刷新 · i 给子代理发消息 · q/Esc 返回聊天", { fg: K.FAINT });
+    screen.text(this.x + 1, this.y + this.h - 2, truncate(' ↑↓ 选择 · Enter 详情 · r 刷新 · i 给子代理发消息 · q/Esc 返回聊天', this.w - 2), { fg: T.DIM });
     this.input.render(screen);
   }
   /** Continuable message to the selected subagent (original panel parity). */
@@ -5063,6 +5574,7 @@ export class SubagentPage extends Widget {
   }
   onMouse(ev) {
     if (ev.kind === "press" && ev.button === 0) {
+      if (!this.view.inside(ev.x, ev.y)) return true;
       const line = ev.y - this.view.y + this.view.scrollY;
       const row = this.rows[line];
       if (row?.kind === "item") {
@@ -5158,14 +5670,19 @@ export class TasksPage extends Widget {
   }
   render(screen) {
     screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", { bg: T.BG });
+    this.view.h = Math.max(0, this.h - 1);
     this.view.setLines(this.groups.map((row) => {
       if (row.kind === "header") return [{ t: row.text, fg: K.ACCENT, bold: true }];
       if (row.kind === "empty") return [{ t: row.text, fg: K.FAINT }];
       const sel = this.selector[this.sel] === row.index;
-      return [{ t: row.text, fg: sel ? T.SELFG : K.TXT, bg: sel ? T.MENUSEL : -1, bold: sel }];
-    }), { keep: true });
+      return [{ t: row.text, fg: sel ? T.SELFG : K.TXT, bold: sel }];
+    }));
+    const selected = this.groups.findIndex(row => row.index != null && row.index === this.selector[this.sel]);
+    this.view.rowBg = i => i === selected ? T.MENUSEL : undefined;
+    if (this.lastSelection !== selected) this.view.reveal(selected);
+    this.lastSelection = selected;
     this.view.render(screen);
-    screen.text(this.x + 1, this.y + this.h - 1, " ↑↓ 选择 · Enter 详情 · q/Esc 返回聊天", { fg: K.FAINT });
+    screen.text(this.x + 1, this.y + this.h - 1, truncate(' ↑↓ 选择 · Enter 详情 · q/Esc 返回聊天', this.w - 2), { fg: T.DIM });
   }
   openDetail() {
     const rowIdx = this.selector[this.sel];
@@ -5189,6 +5706,7 @@ export class TasksPage extends Widget {
   }
   onMouse(ev) {
     if (ev.type === "mouse" && ev.kind === "press" && ev.button === 0) {
+      if (!this.view.inside(ev.x, ev.y)) return true;
       const line = ev.y - this.view.y + this.view.scrollY;
       const row = this.groups[line];
       if (row?.kind === "item") { this.sel = this.selector.indexOf(row.index); this.openDetail(); }
@@ -5451,14 +5969,17 @@ export class ChangesPage extends Widget {
     const title = this.detail
       ? ` 文件/改动 · ${this.detail.rel}`
       : ` 文件/改动（${this.order.length}）${this.watching ? ` · 会话 ${String(this.watching).slice(0, 8)}` : ""}${this.watch ? " · 已订阅 Host 改动流" : ""}`;
-    screen.text(this.x + 1, this.y, truncate(title, Math.max(10, this.w - 2)), { fg: K.ACCENT, bold: true });
+    screen.text(this.x + 1, this.y, truncate(title, this.w - 2), { fg: T.ACCENT, attrs: 1 });
+    this.view.y = this.y + 1;
+    this.view.h = Math.max(0, this.h - (this.notice ? 3 : 2));
+    this.view.rowBg = i => !this.detail && this.order.length && i === this.sel ? T.MENUSEL : undefined;
     this.view.setLines(this.detail ? this.#detailRows() : this.#rows());
     this.view.render(screen);
-    if (this.notice) screen.text(this.x + 1, this.y + this.h - 2, truncate(` ${this.notice}`, Math.max(10, this.w - 2)), { fg: K.WARN });
+    if (this.notice) screen.text(this.x + 1, this.y + this.h - 2, truncate(` ${this.notice}`, this.w - 2), { fg: K.WARN });
     const foot = this.detail
       ? " j/k 滚动 · PgDn 加载更多 · h 返回列表 · q/Esc 返回聊天"
       : " ↑↓ 选择 · Enter 查看内容/diff · r 刷新 · q/Esc 返回聊天";
-    screen.text(this.x + 1, this.y + this.h - 1, foot, { fg: K.FAINT });
+    screen.text(this.x + 1, this.y + this.h - 1, truncate(foot, this.w - 2), { fg: T.DIM });
   }
   onKey(ev) {
     if (ev.type !== "key") return false;
@@ -5482,6 +6003,7 @@ export class ChangesPage extends Widget {
     if (ev.name === "up" || ev.name === "down") {
       if (this.order.length === 0) return false;
       this.sel = wrapIndex(this.sel + (ev.name === "up" ? -1 : 1), this.order.length);
+      this.view.reveal(this.sel);
       this.app.redraw();
       return true;
     }
@@ -5493,7 +6015,7 @@ export class ChangesPage extends Widget {
   }
   onMouse(ev) {
     if (ev.type === "mouse" && ev.kind === "press" && ev.button === 0) {
-      if (this.detail) return true;
+      if (this.detail || !this.view.inside(ev.x, ev.y)) return true;
       const line = ev.y - this.view.y + this.view.scrollY;
       if (line >= 0 && line < this.order.length) { this.sel = line; void this.openDetail(); }
       return true;

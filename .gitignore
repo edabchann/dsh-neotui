@@ -5,3 +5,8 @@ node_modules/
 *.log
 .DS_Store
 .npmrc-publish
+.npmrc
+.env
+.env.local
+*.raw
+__pycache__/

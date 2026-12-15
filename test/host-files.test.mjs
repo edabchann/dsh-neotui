@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Screen } from "../src/screen.js";
+import { Api, PROTOCOL_030 } from "../src/api.js";
 import { HostFiles, parseChangeFrame, parseUnifiedPatch, listingRows, listingRow } from "../src/host-files.js";
 import { ChangesPage } from "../src/panels.js";
 import { Input } from "../src/widgets.js";
@@ -43,6 +44,48 @@ function fakeApp(api, { currentSession = "s1", sessions = [{ sessionId: "s1", cw
   app.files = new HostFiles(app);
   return app;
 }
+
+test("0.3 byte windows and complete files use readBytes options and lossless multipart bytes", async () => {
+  const calls = [];
+  const api = new Api({ protocol: PROTOCOL_030, fetchImpl: async (url, init) => {
+    const { method, payload } = JSON.parse(init.body);
+    calls.push([method, payload.args]);
+    const form = new FormData();
+    form.set("bytes-0", new Blob([Uint8Array.of(0, 255, 1)]));
+    form.set("metadata", JSON.stringify({ type: "server-response", result: { ok: true, value: { data: null, eof: true } },
+      attachments: [{ path: ["data"], codec: "bytes", part: "bytes-0" }] }));
+    return new Response(form);
+  } });
+  const { files } = fakeApp(api);
+  const full = await files.readAll("file");
+  assert.deepEqual(full.value.data, Buffer.from([0, 255, 1]));
+  await files.readBytes("file", { offset: 2, length: 3 });
+  assert.deepEqual(calls.map(([method, args]) => [method, args.options]), [
+    ["workspaceFiles/readBytes", {}], ["workspaceFiles/readBytes", { range: { offset: 2, length: 3 } }],
+  ]);
+});
+
+test("0.3 directory invalidations emit child changes, never the watched root", async () => {
+  const entries = [{ name: "a", type: "file", size: 1 }];
+  const api = fakeApi({ handler: () => ({ entries }) });
+  api.current = true;
+  let push;
+  api.subscribeRemote = (method, args, handlers) => {
+    assert.equal(method, "workspaceFiles/changes");
+    assert.deepEqual(args, { workspaceFileScopeId: "s1", path: "/ws" });
+    push = handlers.onItem;
+    return { close() {} };
+  };
+  const frames = [];
+  const watch = fakeApp(api).files.watchChanges("s1", { onFrame: f => frames.push(f.change) });
+  push({ kind: "ready" });
+  await new Promise(resolve => setImmediate(resolve));
+  entries.splice(0, 1, { name: "b", type: "file", size: 2 });
+  push({ kind: "change", change: { absolutePath: "/ws" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(frames, [{ absolutePath: "/ws/b", status: "created" }, { absolutePath: "/ws/a", absent: true }]);
+  watch.close();
+});
 
 const LISTING = {
   path: "", truncated: false,

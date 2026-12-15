@@ -2,6 +2,8 @@
 // webserver's real listening port, then hands stdin/stdout to the terminal UI
 // and disposes with the tree.
 import { launchTui } from "dsh-neotui";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 /** Stable Cordis plugin name. */
 export const name = "tui-runtime";
@@ -15,7 +17,7 @@ function waitForPort(webServer, { timeoutMs = 10000, intervalMs = 25 } = {}) {
   return new Promise((resolve, reject) => {
     const t0 = Date.now();
     const tick = () => {
-      const port = webServer.listenedPort;
+      const port = webServer.port;
       if (port !== undefined && port !== null) { resolve(port); return; }
       if (Date.now() - t0 > timeoutMs) { reject(new Error("tui-runtime: webserver did not bind within 10s")); return; }
       setTimeout(tick, intervalMs);
@@ -29,30 +31,54 @@ function normalizeAttach(raw) {
   return `http://127.0.0.1:${raw}`;
 }
 
+// Only the profile runs inside the launcher. Its installation may differ from
+// both PATH and the dependencies of the directory containing this plugin.
+function launcherVersion() {
+  let root;
+  try { root = dirname(dirname(realpathSync(process.argv[1]))); } catch {}
+  for (const dir of [root, process.env.DSH_INSTALL_DIR]) {
+    if (!dir) continue;
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+      if (pkg.name === '@deepseek-ai/dsh' && pkg.version) return pkg.version;
+    } catch {}
+  }
+}
+
 export function apply(ctx) {
   const startup = ctx.tuiStartup;
+  if (startup.incognito) process.env.DSH_TUI_INCOGNITO = "1";
   const resolveBase = async () => {
     if (startup.attach) return normalizeAttach(startup.attach);
     const webServer = ctx.webServer;
     if (webServer === undefined) throw new Error("tui-runtime: no embedded webserver and no --attach target");
-    return `http://127.0.0.1:${await waitForPort(webServer)}`;
+    await waitForPort(webServer);
+    return webServer.getOrigin();
   };
   const dispose = launchTui({
-    log: (...args) => ctx.logger.warn(...args),
+    embeddedVersion: startup.attach ? undefined : launcherVersion(),
     resume: startup.session,
-    token: startup.token ?? process.env.DSH_TUI_TOKEN,
+    cwd: startup.cwd,
+    localHost: !startup.attach || startup.localWorkspace,
+    llm: startup.attach ? undefined : { stream: (...args) => ctx.get("llm").stream(...args) },
+    token: startup.attach ? startup.token : undefined,
     getBase: resolveBase,
-    // Self-host mode: the connection row mints this process's launch token, so
-    // the TUI can authenticate to its own /api exactly like a browser would.
-    // Attach mode has no local authority over the target host: --token /
-    // DSH_TUI_TOKEN is the only honest source.
+    // The token provider contributes the entry URL asynchronously at boot.
+    // Never send a locally minted token to an --attach target.
     getToken: async () => {
-      if (startup.token !== undefined) return startup.token;
-      if (startup.attach) return process.env.DSH_TUI_TOKEN;
-      const connection = ctx.get("connection");
-      const authenticated = connection?.authenticatedUrl?.(await resolveBase());
-      if (typeof authenticated !== "string") return undefined;
-      try { return new URL(authenticated).searchParams.get("token") ?? undefined; } catch { return undefined; }
+      if (startup.attach) return undefined;
+      const base = await resolveBase();
+      const deadline = Date.now() + 10000;
+      do {
+        const entries = [];
+        ctx.emit(ctx.webServer, "webserver/entry-url", base, entries);
+        for (const entry of entries) {
+          const url = new URL(entry.url, base);
+          if (url.origin === base && url.searchParams.has("token")) return url.searchParams.get("token");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } while (Date.now() < deadline);
+      throw new Error("tui-runtime: no authenticated Host entry URL; check authentication-token");
     },
   });
   ctx.on("dispose", dispose);

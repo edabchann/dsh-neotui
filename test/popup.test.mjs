@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ApprovalPopup, QuestionPopup } from "../src/views.js";
+import { Screen } from '../src/screen.js';
+import { T } from '../src/theme.js';
 
 function appHarness() {
   const calls = [];
@@ -71,6 +73,10 @@ test("long plan review scrolls with PgDn/Home/End and wheel", () => {
   popup.detailPage = 10;
   popup.onKey({ type: "key", name: "pagedown" });
   assert.equal(popup.detailScrollY, 10);
+  popup.onKey({ type: 'key', name: 'pgdn' });
+  assert.equal(popup.detailScrollY, 20);
+  popup.onKey({ type: 'key', name: 'pgup' });
+  assert.equal(popup.detailScrollY, 10);
   popup.onKey({ type: "key", name: "end" });
   assert.equal(popup.detailScrollY, Math.max(0,popup.detailTotal-popup.detailPage));
   popup.onKey({ type: "key", name: "home" });
@@ -103,6 +109,33 @@ test("question mouse only activates the rendered option text hitbox", async () =
   popup.onMouse({type:"mouse",kind:"press",button:0,x:box.x1,y:box.y1});
   await Promise.resolve();
   assert.equal(calls[0][0],"respond");
+});
+
+test('question focus remains visible and fully highlighted after a narrow resize', () => {
+  const { app } = appHarness();
+  const options = Array.from({ length: 20 }, (_, i) => ({ label: `choice ${i}`, description: '多行说明'.repeat(10) }));
+  const popup = new QuestionPopup({ app, frame: { questions: [{ question: 'select', options }] } });
+  for (let n = 0; n < 18; n++) popup.onKey({ type: 'key', name: 'down' });
+  for (const [w, h] of [[80, 24], [36, 12], [30, 6]]) {
+    app.screen = new Screen(w, h);
+    popup.render(app.screen);
+    const y = popup.optionRows[18];
+    assert.ok(y > popup.y && y < popup.y + popup.h - 1);
+    assert.ok(app.screen.cells[y].slice(popup.x + 1, popup.x + popup.w - 1).every(cell => cell.bg === T.MENUSEL));
+    assert.equal(popup.optionHitboxes[0], undefined);
+  }
+});
+
+test('overflowing answer explanations stay readable with the question scroll keys', () => {
+  const { app } = appHarness();
+  app.screen = new Screen(34, 11);
+  const options = [{ label: '详细说明', description: '多行说明'.repeat(50) + '\nEND' }];
+  const popup = new QuestionPopup({ app, frame: { questions: [{ question: '选一项', options }] } });
+  popup.render(app.screen);
+  popup.onKey({ type: 'key', name: 'end' });
+  popup.render(app.screen);
+  assert.ok(app.screen.cells.some(row => row.map(cell => cell.ch).join('').includes('END')));
+  assert.ok(popup.optionHitboxes[0]);
 });
 
 test("question skip is a real list item and submits a skipped answer", async () => {

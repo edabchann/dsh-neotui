@@ -3,10 +3,14 @@
 # drive mouse clicks via SGR sequences, and snapshot the screen grid to assert
 # the new click behaviors (right-click expand/collapse, chat<->trajectory
 # jump, trajectory 详细/简略, user-message prefix).
-import os, pty, time, signal, fcntl, termios, struct, select, re, sys
+import os, pty, time, signal, fcntl, termios, struct, select, re, sys, tempfile
+from pathlib import Path
 
 ROWS, COLS = 44, 118
-CAP = "/home/edabchann/dsh/tui/test/click-live.raw"
+REPO = Path(__file__).resolve().parents[1]
+port = os.environ.get('DSH_TUI_TEST_PORT', '')
+if not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+    raise SystemExit('Set DSH_TUI_TEST_PORT to an isolated test Host port. This manual test records the screen.')
 
 # ---- minimal ANSI grid emulator (enough for screen.js output) ----
 class Grid:
@@ -83,8 +87,8 @@ class Grid:
 env = dict(os.environ)
 pid, fd = pty.fork()
 if pid == 0:
-    os.chdir("/home/edabchann/dsh/tui")
-    os.execvpe("dsh", ["dsh", "--profile", "dsh-neotui", "--attach", "http://127.0.0.1:3080"], env)
+    os.chdir(REPO)
+    os.execvpe("dsh", ["dsh", "--profile", "dsh-neotui", "--attach", port], env)
 
 def set_size(rows, cols):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -239,6 +243,8 @@ try:
     os.kill(pid, signal.SIGKILL)
 except ProcessLookupError:
     pass
-open(CAP, "wb").write(b"".join(out))
+with tempfile.NamedTemporaryFile(prefix='neotui-click-', suffix='.raw', delete=False) as capture:
+    capture.write(b''.join(out))
+    print('Screen recording:', capture.name)
 print("\nsummary:", sum(1 for _, ok in results if ok), "/", len(results), "passed")
 sys.exit(0 if all(ok for _, ok in results) else 1)

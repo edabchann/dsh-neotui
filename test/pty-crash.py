@@ -1,33 +1,37 @@
 #!/usr/bin/env python3
-# Strict real-PTY attach lifecycle test. Exit 0 = pass/host-unavailable skip,
-# exit 1 = terminal lifecycle or runtime failure. Capture is saved only on fail.
+# Real-PTY integration test. Private Host boot failures fail the suite.
 #
-# Phase 1 (lifecycle): when a live DSH host already answers on 127.0.0.1:3080,
-#   attach to it and assert the terminal lifecycle contract.
+# Phase 1 (lifecycle): boot the self-hosted bundle in an empty private home.
 # Phase 2 (RPC data): boot a private `dsh --profile web` host on an OS-picked
 #   port, seed one session through the public HTTP API with a unique title and
 #   message marker, then attach the TUI with that host's launch token and assert
 #   the rendered frame carries the HOST-returned values — the sidebar title
 #   proves session/list, the marker message proves session/page. This covers the
-#   0.1.5 wire contract end to end, not terminal lifecycle alone.
+#   wire contract end to end, not terminal lifecycle alone.
 # Phase 3 (approval push): same private host, but its model route points at a
 #   local stub that requests a sandbox escalation. The Host therefore opens an
-#   approval waterfall, which can reach the TUI ONLY over the 0.1.5 Remote mux
-#   ($events). The phase asserts the approval popup renders (push works) and that
-#
+#   approval waterfall on the Remote mux ($events); pressing y makes the Host
+#   record the decision and run the tool ($events/result).
+# Phase 4: assert that partial text reaches the screen before a turn finishes.
 # Phase 5 (Host-sourced file access): the TUI runs inside a mount namespace
 #   where the session workspace path is bind-mounted onto a decoy directory
 #   (same names, different content, none of the Host-only entries). Completion,
 #   the file picker and the preview pane must still resolve the HOST files.
-#   pressing y makes the Host record the decision and run the tool ($events/result).
-import os, pty, time, signal, fcntl, termios, struct, json, socket, select, re, secrets, shutil
-import subprocess, urllib.request, urllib.error
+# Phase 6: verify that a Host file write appears in the changes tab.
+import os, pty, time, signal, fcntl, termios, struct, json, select, re, secrets, shutil
+import subprocess, urllib.request, urllib.error, tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TESTHOME = os.path.join(REPO, ".testhome")
+# npm prepends every ancestor's node_modules/.bin, which may contain a
+# different dsh than the one running this session. Allow an explicit override.
+install = os.environ.get("DSH_INSTALL_DIR")
+DSH = os.environ.get("DSH_TUI_TEST_CLI") or (os.path.join(install, "lib", "bin.js") if install else "dsh")
+if not shutil.which(DSH):
+    raise SystemExit(f"Missing DSH CLI: {DSH}; set DSH_TUI_TEST_CLI to the executable")
+DSH = os.path.realpath(shutil.which(DSH))
+_fixture = tempfile.TemporaryDirectory(prefix="neotui-pty-", dir=os.environ.get("TMPDIR"))
+TESTHOME = _fixture.name
 HOSTHOME = os.path.join(TESTHOME, "host")
-FAIL_RAW = os.path.join(REPO, "test", "pty-crash.raw")
-HOST, PORT = "127.0.0.1", 3080
 # Cursor-addressed diff rendering inserts CSI sequences between nearly every
 # glyph; strip control sequences before asserting visible application copy.
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[()][A-Z0-9])")
@@ -37,18 +41,19 @@ def plain(raw_bytes):
     return ANSI.sub("", raw_bytes.decode("utf-8", "replace"))
 
 
-def port_open(host, port, timeout=0.5):
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+def private_env(home):
+    env = dict(os.environ, DSH_HOME=home, TMPDIR=TESTHOME)
+    for key in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DSH_TUI_TOKEN", "DSH_TUI_PROTOCOL", "DSH_TUI_RESUME_SESSION"):
+        env.pop(key, None)
+    return env
 
 
-def run_pty(argv, env, rows, cols, drive, settle):
+def run_pty(argv, env, rows, cols, drive, settle, *, stderr=None):
     """Run one command in a real PTY, drive its keys, and return the captured bytes."""
     pid, fd = pty.fork()
     if pid == 0:
+        if stderr is not None:
+            os.dup2(stderr.fileno(), 2)
         os.chdir(REPO)
         os.execvpe(argv[0], argv, env)
 
@@ -103,8 +108,7 @@ def run_pty(argv, env, rows, cols, drive, settle):
 
 def write_tui_profile():
     """Materialize the TUI profile fixture and return its environment."""
-    env = dict(os.environ)
-    env["DSH_HOME"] = TESTHOME
+    env = private_env(TESTHOME)
     profile_dir = os.path.join(TESTHOME, "profiles", "tui")
     os.makedirs(profile_dir, exist_ok=True)
     with open(os.path.join(profile_dir, "package.json"), "w", encoding="utf-8") as stream:
@@ -117,20 +121,45 @@ def write_tui_profile():
                 stream.write(content)
     profile_modules = os.path.join(profile_dir, "node_modules")
     os.makedirs(profile_modules, exist_ok=True)
-    for name, target in (("dsh-neotui-app", os.path.join(REPO, "app")), ("dsh-neotui", REPO)):
+    # Copy the bundle's shipped files so Node resolves its imports through this
+    # fixture, not a stale dsh-cmdline or published client above the checkout.
+    bundle = os.path.join(profile_modules, "dsh-neotui-app")
+    shutil.copytree(os.path.join(REPO, "app", "src"), os.path.join(bundle, "src"))
+    for name in ("package.json", "cordis.patch.yml"):
+        shutil.copyfile(os.path.join(REPO, "app", name), os.path.join(bundle, name))
+    os.symlink(REPO, os.path.join(profile_modules, "dsh-neotui"), target_is_directory=True)
+    for name in ("commander", "@deepseek-ai/dsh-cmdline"):
+        target = subprocess.check_output([
+            "node", "-e", "const {findPackageJSON} = require('node:module'); "
+            "console.log(require('node:path').dirname(findPackageJSON(process.argv[2], process.argv[1])))",
+            DSH, name,
+        ], text=True).strip()
         link = os.path.join(profile_modules, name)
-        if os.path.lexists(link) and not os.path.islink(link):
-            raise RuntimeError(f"PTY fixture path is not a symlink: {link}")
-        if os.path.islink(link) and os.path.realpath(link) != os.path.realpath(target):
-            os.unlink(link)
-        if not os.path.lexists(link):
-            os.symlink(target, link, target_is_directory=True)
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(target, link, target_is_directory=True)
     return env
 
 
 def lifecycle_phase(env):
-    """Phase 1: attach to the already-running host and assert terminal lifecycle."""
+    """Phase 1: a stale attach token must not override the embedded Host token."""
+    answer = 'SIDE' + secrets.token_hex(4).upper()
+    server, port = start_stub_llm([answer], stream_delay=0.05)
     def drive(fd, out, drain, set_size):
+        os.write(fd, b':')
+        drain(0.4, out)
+        os.write(fd, b'\x1b')
+        drain(0.3, out)
+        os.write(fd, b'i')
+        drain(0.3, out)
+        os.write(fd, b'\x1b[200~/btw offline-check\x1b[201~')
+        drain(0.3, out)
+        os.write(fd, b'\r')
+        for _ in range(30):
+            drain(0.2, out)
+            if answer in plain(b''.join(out)):
+                break
+        os.write(fd, b'\x1b')
+        drain(0.3, out)
         os.write(fd, b"\x1b[<0;6;2M\x1b[<0;6;2m")
         drain(2, out)
         for _ in range(6):
@@ -144,21 +173,33 @@ def lifecycle_phase(env):
         os.write(fd, b"\x11")
         drain(3, out)
 
-    raw_bytes = run_pty(["dsh", "--profile", "tui", "--attach", f"http://{HOST}:{PORT}"], env, 35, 100, drive, 9)
+    try:
+        raw_bytes = run_pty([DSH, "--profile", "tui", "--cwd", REPO],
+                            dict(env, DSH_TUI_TOKEN="stale-attach-token", DSH_TUI_NO_SPLASH="1",
+                                 DEEPSEEK_API_KEY="stub-key", DEEPSEEK_BASE_URL=f"http://127.0.0.1:{port}"), 35, 100, drive, 9)
+    finally:
+        server.shutdown()
+        server.server_close()
     raw = raw_bytes.decode("utf-8", "replace")
     text = plain(raw_bytes)
+    runtime_version = subprocess.check_output([DSH, '--version'], env=env, text=True).strip().removeprefix('v')
     checks = {
         "alternate screen entered": "\x1b[?1049h" in raw,
         "alternate screen left": "\x1b[?1049l" in raw,
+        "embedded welcome identifies the running Host": f"Host v{runtime_version}" in text,
         "SGR mouse enabled": "\x1b[?1006h" in raw,
         "SGR mouse disabled": "\x1b[?1006l" in raw,
-        "rendered DSH surface": ("Ctrl" in text and "/home/" in text and ("任务" in text or "输入" in text)),
+        "rendered DSH surface": ("Ctrl" in text and ("任务" in text or "输入" in text)),
+        "command palette rendered": "输入以筛选" in text,
+        "embedded /btw answered without tools": answer in text and server.side_ok,
+        "embedded Host authenticated and created a session": any(
+            name.startswith("session-") for _, dirs, _ in os.walk(os.path.join(TESTHOME, "sessions")) for name in dirs),
         "no runtime fatal": not any(term in raw for term in ("TypeError", "RangeError", "Cannot find package", "plugin(s) failed to load", "fatal:")),
     }
     return checks, raw_bytes
 
 
-# ---- private 0.1.5 host + HTTP API -----------------------------------------
+# ---- private Web host + HTTP API -------------------------------------------
 
 WEB_PROFILE = {"name": "dsh-profile-web", "private": True, "dependencies": {}, "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"], "patchReload": "live"}}}
 
@@ -177,11 +218,10 @@ def boot_private_host(timeout=75, extra_env=None, log_name="web.log"):
                 stream.write(content)
     log_path = os.path.join(HOSTHOME, log_name)
     log = open(log_path, "w", encoding="utf-8")
-    env = dict(os.environ)
-    env["DSH_HOME"] = HOSTHOME
+    env = private_env(HOSTHOME)
     env.update(extra_env or {})
     process = subprocess.Popen(
-        ["dsh", "--profile", "web", "--port", "0", "--no-open"],
+        [DSH, "--profile", "web", "--port", "0", "--no-open"],
         stdout=log, stderr=subprocess.STDOUT, env=env, cwd=REPO, start_new_session=True,
     )
     deadline = time.time() + timeout
@@ -278,20 +318,62 @@ def data_phase(env):
             drain(2, out)
 
         raw_bytes = run_pty(
-            ["dsh", "--profile", "tui", "--attach", f"http://127.0.0.1:{port}", "--token", token, "--session", session_id],
+            [DSH, "--profile", "tui", "--attach", f"http://127.0.0.1:{port}/?token={token}", "--session", session_id],
             env, 60, 150, drive, 5,
         )
         raw = raw_bytes.decode("utf-8", "replace")
         text = plain(raw_bytes)
         checks = {
+            "explicit session opened without creating a draft": len(api_session(port, token, "session/list", {"_request": {}})["items"]) == 1,
             "alternate screen entered": "\x1b[?1049h" in raw,
             "no runtime fatal": not any(term in raw for term in ("TypeError", "RangeError", "Cannot find package", "plugin(s) failed to load", "fatal:")),
             # session/list: the sidebar row renders the title the host returned.
             "host session title rendered (session/list)": marker in text,
             # session/page: the chat pane renders the durable user message text.
             "host session message rendered (session/page)": f"{marker}-MSG" in text,
+            "profile diagnostics stay off the terminal": "[api]" not in raw,
         }
-        return checks, raw_bytes
+        # Match normal interactive use: stdout and stderr share one PTY. A log
+        # newline here scrolls the alternate screen behind the renderer's back.
+        # Disjoint labels repaint in full when the active title changes.
+        second = 'switch' + ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyz') for _ in range(9))
+        seed_session(port, token, second)
+
+        def switch(fd, out, drain, set_size):
+            def expect_title(start, name, returning=False):
+                deadline = time.monotonic() + 12
+                # The sidebar may already contain both titles. Match the
+                # active session in the footer; history may be off-screen.
+                # On '-' the unchanged suffix is absent from the ANSI diff.
+                needle = name if returning else name + '  有效'
+                while needle not in plain(b"".join(out[start:])):
+                    if time.monotonic() >= deadline or not drain(0.15, out):
+                        raise RuntimeError(f"missing active session title: {name}")
+
+            expect_title(0, marker)
+            os.write(fd, b" ss")
+            drain(0.3, out)
+            os.write(fd, b"/")
+            drain(0.15, out)
+            start = len(out)
+            os.write(fd, second.encode() + b"\r\r")
+            expect_title(start, second)
+            drain(0.4, out)
+            start = len(out)
+            os.write(fd, b"-")
+            expect_title(start, marker, returning=True)
+            drain(0.4, out)
+            os.write(fd, b"\x11")
+            drain(2, out)
+
+        switched = run_pty(
+            ["node", os.path.join(REPO, "bin/dsh-tui.js"), "--attach", str(port), "--session", session_id],
+            dict(env, DSH_TUI_TOKEN=token), 40, 150, switch, 0.2,
+        )
+        checks["standalone A → B → A without terminal log pollution"] = (
+            b"\x1b[?1049l" in switched and not any(s in switched for s in (
+                b"[dsh-tui]", b"[api]", b"session/follow", b"fatal:", token.encode())))
+        return checks, raw_bytes + switched
     except Exception as error:  # noqa: BLE001 - any harness fault is a test failure
         print(f"NOTE: data phase aborted: {type(error).__name__}: {error}")
         return {"data phase completed": False}, b""
@@ -312,7 +394,7 @@ def data_phase(env):
 
 """
 The private web host has no model credential, so phase 3 points the
-`deepseek-official` route at a local OpenAI-compatible stub (DEEPSEEK_BASE_URL /
+`deepseek-official` route at a local Messages API stub (DEEPSEEK_BASE_URL /
 DEEPSEEK_API_KEY). The stub asks for one `bash` call that escalates the sandbox
 to `danger-full-access` — strictly wider than the session's `workspace-write`
 preset, which is exactly what makes the Host open an `approval/request`
@@ -331,7 +413,7 @@ STUB_TOOL_ARGS = {
 
 
 def start_stub_llm(stream_deltas=None, stream_delay=1.0, tool_name="bash", tool_args=None):
-    """Serve a deterministic streaming chat/completions stub; return (server, port).
+    """Serve a deterministic streaming Messages stub; return (server, port).
 
     With `stream_deltas` (a list of strings) the stub streams exactly those
     content deltas `stream_delay` seconds apart — the slow stream phase 4 needs
@@ -341,24 +423,24 @@ def start_stub_llm(stream_deltas=None, stream_delay=1.0, tool_name="bash", tool_
     import threading
 
     def chunks(payload):
-        model = payload.get("model") or "stub-model"
-        call_args = STUB_TOOL_ARGS if tool_args is None else tool_args
-        if stream_deltas is not None:
-            out = [{"id": "stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}]
-            for part in stream_deltas:
-                out.append({"id": "stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": {"content": part}, "finish_reason": None}]})
-            out.append({"id": "stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
-            return out
-        saw_tool_result = any(message.get("role") == "tool" for message in payload.get("messages", []))
-        if saw_tool_result:
-            return [
-                {"id": "stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "approved-and-ran"}, "finish_reason": None}]},
-                {"id": "stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-            ]
-        return [
-            {"id": "stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_stub_1", "type": "function", "function": {"name": tool_name, "arguments": json.dumps(call_args)}}]}, "finish_reason": None}]},
-            {"id": "stub", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
-        ]
+        saw_result = any(isinstance(part, dict) and part.get("type") == "tool_result"
+                         for message in payload.get("messages", []) for part in message.get("content", []))
+        yield {"type": "message_start", "message": {"role": "assistant", "model": payload.get("model"),
+                                                    "usage": {"input_tokens": 10, "output_tokens": 0}}}
+        if stream_deltas is not None or saw_result:
+            yield {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
+            for part in stream_deltas or ["approved-and-ran"]:
+                yield {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": part}}
+            reason = "end_turn"
+        else:
+            yield {"type": "content_block_start", "index": 0, "content_block": {
+                "type": "tool_use", "id": "call_stub_1", "name": tool_name, "input": {}}}
+            yield {"type": "content_block_delta", "index": 0, "delta": {
+                "type": "input_json_delta", "partial_json": json.dumps(tool_args or STUB_TOOL_ARGS)}}
+            reason = "tool_use"
+        yield {"type": "content_block_stop", "index": 0}
+        yield {"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 10}}
+        yield {"type": "message_stop"}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
@@ -383,6 +465,8 @@ def start_stub_llm(stream_deltas=None, stream_delay=1.0, tool_name="bash", tool_
                 payload = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:
                 payload = {}
+            if 'offline-check' in json.dumps(payload.get('messages')):
+                self.server.side_ok = not payload.get('tools')
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.send_header("cache-control", "no-cache")
@@ -390,12 +474,11 @@ def start_stub_llm(stream_deltas=None, stream_delay=1.0, tool_name="bash", tool_
             for chunk in chunks(payload):
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
                 self.wfile.flush()
-                if stream_deltas is not None:
+                if stream_deltas is not None and chunk["type"] == "content_block_delta":
                     time.sleep(stream_delay)
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.side_ok = False
     import threading
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, server.server_address[1]
@@ -471,7 +554,7 @@ def approval_phase(env):
             drain(6, out)
 
         raw_bytes = run_pty(
-            ["dsh", "--profile", "tui", "--attach", f"http://127.0.0.1:{port}", "--token", token, "--session", session_id],
+            [DSH, "--profile", "tui", "--attach", f"http://127.0.0.1:{port}", "--token", token, "--session", session_id],
             env, 60, 150, drive, 5,
         )
         raw = raw_bytes.decode("utf-8", "replace")
@@ -596,7 +679,7 @@ def stream_phase(env):
             drain(2, out)
 
         raw_bytes = run_pty(
-            ["dsh", "--profile", "tui", "--attach", f"http://127.0.0.1:{port}", "--token", token, "--session", session_id],
+            [DSH, "--profile", "tui", "--attach", f"http://127.0.0.1:{port}", "--token", token, "--session", session_id],
             env, 60, 150, drive, 5,
         )
         raw = raw_bytes.decode("utf-8", "replace")
@@ -663,7 +746,6 @@ def remote_correctness_phase(env):
     real_ws = os.path.join(HOSTHOME, "remote-ws")
     decoy_ws = os.path.join(HOSTHOME, "remote-decoy")
     for path in (real_ws, decoy_ws):
-        shutil.rmtree(path, ignore_errors=True)
         os.makedirs(path, exist_ok=True)
     os.makedirs(os.path.join(real_ws, "sub"), exist_ok=True)
     with open(os.path.join(real_ws, "host-only-marker.txt"), "w", encoding="utf-8") as stream:
@@ -715,7 +797,7 @@ def remote_correctness_phase(env):
 
         argv = [
             "bwrap", "--dev-bind", "/", "/", "--bind", decoy_ws, real_ws,
-            "dsh", "--profile", "tui", "--attach", f"http://127.0.0.1:{port}",
+            DSH, "--profile", "tui", "--attach", f"http://127.0.0.1:{port}",
             "--token", token, "--session", session_id,
         ]
         raw_bytes = run_pty(argv, env, 60, 150, drive, 5)
@@ -762,7 +844,6 @@ appear live, from the Host stream.
 def changes_phase(env):
     """Phase 6: a Host-instrumented write becomes a row in 文件/改动."""
     workspace = os.path.join(HOSTHOME, "changes-ws")
-    shutil.rmtree(workspace, ignore_errors=True)
     os.makedirs(workspace, exist_ok=True)
     target = os.path.join(workspace, "written-by-agent.txt")
     server, stub_port = start_stub_llm(tool_name="write", tool_args={"file_path": target, "content": "written by the host write tool\n"})
@@ -807,7 +888,7 @@ def changes_phase(env):
             drain(2, out)
 
         raw_bytes = run_pty(
-            ["dsh", "--profile", "tui", "--attach", f"http://127.0.0.1:{port}", "--token", token, "--session", session_id],
+            [DSH, "--profile", "tui", "--attach", f"http://127.0.0.1:{port}", "--token", token, "--session", session_id],
             env, 60, 150, drive, 5,
         )
         text = plain(raw_bytes)
@@ -839,28 +920,18 @@ def changes_phase(env):
 
 
 def main():
-    live = port_open(HOST, PORT)
-    if not live:
-        print(f"NOTE: no live DSH host at http://{HOST}:{PORT}; data phase covers the attach contract")
-
     env = write_tui_profile()
     failed = []
-    capture = b""
-
-    if live:
-        checks, capture = lifecycle_phase(env)
-        print(f"captured {len(capture)} bytes (attach lifecycle)")
-        for name, ok in checks.items():
-            print(f"{'PASS' if ok else 'FAIL'}: {name}")
-            if not ok:
-                failed.append(name)
+    checks, capture = lifecycle_phase(env)
+    print(f"captured {len(capture)} bytes (embedded lifecycle)")
+    for name, ok in checks.items():
+        print(f"{'PASS' if ok else 'FAIL'}: {name}")
+        if not ok:
+            failed.append(name)
 
     data_checks, data_capture = data_phase(env)
     if data_checks is None:
-        if not live:
-            print("SKIP: live DSH host unavailable and the private host did not boot")
-            raise SystemExit(0)
-        print("NOTE: the private host did not boot; RPC-data assertions were skipped")
+        failed.append("private Web Host did not boot")
     else:
         capture = data_capture
         print(f"captured {len(data_capture)} bytes (RPC data)")
@@ -871,7 +942,7 @@ def main():
 
     approval_checks, approval_capture = approval_phase(env)
     if approval_checks is None:
-        print("NOTE: the private host did not boot; approval-push assertions were skipped")
+        failed.append("private Host for approval push did not boot")
     else:
         capture = approval_capture
         print(f"captured {len(approval_capture)} bytes (approval push)")
@@ -882,7 +953,7 @@ def main():
 
     stream_checks, stream_capture = stream_phase(env)
     if stream_checks is None:
-        print("NOTE: the private host did not boot; live-stream assertions were skipped")
+        failed.append("private Host for live streaming did not boot")
     else:
         capture = stream_capture
         print(f"captured {len(stream_capture)} bytes (live stream)")
@@ -893,7 +964,8 @@ def main():
 
     remote_checks, remote_capture = remote_correctness_phase(env)
     if remote_checks is None:
-        print("NOTE: the private host did not boot; remote-correctness assertions were skipped")
+        if shutil.which("bwrap") is not None:
+            failed.append("private Host for remote file access did not boot")
     else:
         capture = remote_capture
         print(f"captured {len(remote_capture)} bytes (remote file access)")
@@ -904,7 +976,7 @@ def main():
 
     changes_checks, changes_capture = changes_phase(env)
     if changes_checks is None:
-        print("NOTE: the private host did not boot; changes-tab assertions were skipped")
+        failed.append("private Host for the changes tab did not boot")
     else:
         capture = changes_capture
         print(f"captured {len(changes_capture)} bytes (文件/改动 tab)")
@@ -914,9 +986,9 @@ def main():
                 failed.append(name)
 
     if failed:
-        with open(FAIL_RAW, "wb") as stream:
+        with tempfile.NamedTemporaryFile(prefix="neotui-pty-", suffix=".raw", delete=False) as stream:
             stream.write(capture)
-        print(f"FAILED: {', '.join(failed)}; capture saved to {FAIL_RAW}")
+        print(f"FAILED: {', '.join(failed)}; capture saved to {stream.name}")
         raise SystemExit(1)
     print("PTY lifecycle + RPC data + approval push + live stream + remote file access + changes tab PASS")
 

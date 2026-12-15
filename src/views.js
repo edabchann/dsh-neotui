@@ -1,18 +1,43 @@
+import { applyEvent, nodeForEvents, countDispatch, forEachDispatch, DISPATCH_MAX_DEPTH, DISPATCH_MAX_NODES, DISPATCH_RENDER_LINES } from './state/events.js';
+export { nodeForEvents } from './state/events.js';
+import { SidebarTree } from './sidebar.js';
+import { SLASH_COMMANDS, isLocalCommand } from './commands.js';
 // views.js — App composition: session list + chat timeline + approvals + status.
 import { Screen } from "./screen.js";
 import { renderMd, C } from "./md.js";
 import { truncate, strWidth, pad, bars, fmtDuration, fmtClock, fmtDateTime, graphemes, graphemeWidth, takeGraphemes, bytesLabel, prettyJson, looksLikeJson } from "./text.js";
-import { readFileSync, appendFileSync, mkdirSync, existsSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, appendFileSync, mkdirSync, existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { join, basename } from "node:path";
+import { runSideQuestion } from './side-question.mjs';
+import { askSideQuestion } from './side-question-popup.js';
+import { ConnectionPanel, connectionLabel } from './connection-panel.js';
+import { DiffPanel } from './diff.js';
+import { exportSession as saveSession, ExportPanel } from './session-export.js';
+import { AgentPanel } from './agent-panel.js';
+import { ToolJournal } from './tool-journal.js';
+import { projectedCacheStats } from './cache-model.js';
+import { CachePanel } from './cache-panel.js';
+import { SessionLibrary, SessionLibraryState } from './session-library.js';
+import { AdvancedSearchPanel } from './search-panel.js';
+import { clipboardImage } from './clipboard.js';
+import { Leader, leaderGroups } from './leader.js';
+import { PrivacyPanel } from './privacy.js';
+import { NotificationCenter } from './notifications.js';
+import { WindowViews, exchange, dividerAt, partition, readLayout, storeLayout } from './state/windows.js';
+import { join, basename, dirname } from "node:path";
 import { tmpdir, homedir } from "node:os";
-import { createRequire } from "node:module";
 import { Widget, ScrollView, Input, Popup, Menu, StatusBar, wrapIndex } from "./widgets.js";
 import { UploadPicker } from "./file-picker.js";
 import { HostFiles } from "./host-files.js";
+import { DraftStore } from './state/drafts.js';
+import { Outbox, jobLabel } from './state/outbox.js';
+export { buildPromptParts } from './state/outbox.js';
+import { OutboxPanel } from './outbox-panel.js';
+import { stageUploads, retryUpload } from './state/uploads.js';
+import { privacySettings } from './config.js';
 import { userPrefix, saveTuiConfig, loadTuiConfig, userName, busyEnter, foldDefaults, keyBindings, tuiConfigFile, reloadTuiConfig, searchHistory, rememberSearchQuery, promptHistory, rememberPrompt, prefixKeys } from "./config.js";
-import { bindingMatchFor, matchKeyBinding, CHAT_BINDING_ORDER, SIDEBAR_BINDING_ORDER, KEYBINDING_ORDER, INPUT_BINDING_ORDER, INPUT_EDIT_BINDING_ORDER } from "./keybindings.js";
+import { bindingMatchFor, matchKeyBinding, CHAT_BINDING_ORDER, KEYBINDING_ORDER, INPUT_BINDING_ORDER, INPUT_EDIT_BINDING_ORDER } from "./keybindings.js";
 export { userPrefix, saveTuiConfig, loadTuiConfig, userName, busyEnter, foldDefaults, promptHistory, rememberPrompt } from "./config.js";
 import {
   Picker, buildCommandPalette, buildModelPicker, buildModePicker, buildPermissionPicker,
@@ -138,26 +163,24 @@ function spillPathFromText(text) {
   return null;
 }
 
-const require = createRequire(import.meta.url);
 export const TUI_VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version; }
   catch { return "unknown"; }
 })();
-let dshVersionCache = null;
+function releaseVersion(raw) {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim().replace(/^v/, '');
+  return RELEASE_PATTERN.test(value) ? value : null;
+}
+
+// Standalone fallback means exactly the CLI on PATH, not a dependency of
+// this checkout or the DSH installation that happened to spawn our shell.
 export function installedDshVersion(run = spawnSync) {
-  if (dshVersionCache) return dshVersionCache;
-  if (process.env.DSH_VERSION) return (dshVersionCache = process.env.DSH_VERSION.replace(/^v/, ""));
   try {
-    const file = require.resolve("@deepseek-ai/dsh/package.json");
-    const version = JSON.parse(readFileSync(file, "utf8")).version;
-    if (version) return (dshVersionCache = version);
+    const result = run('dsh', ['--version'], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] });
+    if (result.status === 0) return releaseVersion(result.stdout) ?? 'unknown';
   } catch {}
-  try {
-    const result = run("dsh", ["--version"], { encoding: "utf8", timeout: 2000 });
-    const version = String(result.stdout ?? "").trim().replace(/^v/, "");
-    if (result.status === 0 && version) return (dshVersionCache = version);
-  } catch {}
-  return (dshVersionCache = "unknown");
+  return 'unknown';
 }
 
 async function latestNpmVersion(name) {
@@ -174,12 +197,14 @@ async function latestNpmVersion(name) {
   } finally { clearTimeout(timer); }
 }
 
+const RELEASE_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
 /** Semver comparison for update checks. Returns null for an unparseable value,
  * otherwise -1/0/1 for left older/equal/newer than right. In particular, a
  * locally newer build must never be advertised as "可更新" to an older npm tag. */
 function compareSemver(left, right) {
   const parse = (value) => {
-    const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value ?? ""));
+    const match = RELEASE_PATTERN.exec(String(value ?? '').replace(/^v/, ''));
     if (!match) return null;
     return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") ?? [] };
   };
@@ -494,325 +519,6 @@ function diffText(oldText, newText, width) {
   return lines;
 }
 
-// ---- Chat node model ----
-
-/** Apply ONE event onto a mutable nodes array (shared by full-window
- *  derivation and the incremental mux merge — the two paths must agree).
- *  `state` carries the current step number across calls ({ step: number }). */
-function applyEvent(nodes, event, view, log, state = null) {
-  const st = state ?? { step: null };
-  const cur = () => nodes[nodes.length - 1];
-  const d = event.data ?? {};
-  switch (event.type) {
-      case "step/start": {
-        st.step = d.step ?? (st.step ?? 0) + 1;
-        st.stepStartAt = event.time ?? Date.now();
-        st.firstTokenAt = undefined;
-        st.lastUsage = undefined;
-        break;
-      }
-      case "user/message": {
-        const message = d.message ?? d;
-        const content = d.content ?? message.content;
-        const text = partsToText(content);
-        const images = partsToImages(content);
-        const id = d.id ?? message.id ?? null;
-        const source = d.source ?? message.source ?? { kind: "user" };
-        // Only a direct human prompt starts a foreground turn timer. Injected
-        // context, goal rounds and subagent receipts are distinct transcript
-        // nodes and must never masquerade as the user's own speech.
-        const direct = source?.kind === "user";
-        const turnStartAt = direct ? (st.turnStart ?? event.time ?? Date.now()) : null;
-        const kind = direct ? "user" : source?.kind === "goal" ? "goal-round"
-          : (source?.kind === "subagent-report" || source?.kind === "subagent-settled") ? "subagent-receipt" : "context";
-        if (text !== null || images) nodes.push({ kind, text: text ?? "", images, id, source, step: st.step, turnStartAt });
-        break;
-      }
-      case "assistant/message": {
-        const parts = d.message?.content ?? [];
-        const blocks = [];
-        for (const p of parts) {
-          if (p.type === "text") blocks.push({ kind: "text", text: p.text ?? "" });
-          else if (p.type === "reasoning") blocks.push({ kind: "reasoning", text: p.text ?? "" });
-          // tool-call content parts are SKIPPED: the tool/call event that
-          // immediately follows carries the callId and args, and tool/result
-          // attaches to that block. Emitting one here too doubles every bash.
-          else if (p.type === "tool-call") { /* handled by tool/call event */ }
-          else blocks.push({ kind: "other", text: (prettyJson(JSON.stringify(p)) ?? JSON.stringify(p)).slice(0, 500) });
-        }
-        // Finalization stamps: endedAt marks when the message completed. The
-        // final message REPLACES the chunk-built blocks, so carry their start
-        // times by position (same rule as syncTail's inheritStarts) —
-        // otherwise every reloaded think block loses 耗时 after completion.
-        const last = cur();
-        const prevBlocks = last && last.kind === "assistant" ? last.blocks ?? [] : [];
-        for (const b of blocks) b.endedAt = event.time ?? Date.now();
-        for (let bi = 0; bi < blocks.length; bi++) {
-          if (blocks[bi].startedAt === undefined && prevBlocks[bi]?.startedAt !== undefined) blocks[bi].startedAt = prevBlocks[bi].startedAt;
-        }
-        const images = partsToImages(d.message?.content);
-        const id = d.message?.id ?? null;
-        if (last && last.kind === "assistant" && last.streaming !== false) {
-          last.blocks = blocks;
-          last.images = images ?? last.images;
-          last.id = id ?? last.id;
-          last.streaming = false;
-        } else {
-          nodes.push({ kind: "assistant", blocks, images, id, streaming: false, step: st.step, turn: st.turn });
-        }
-        break;
-      }
-      case "assistant/chunk": {
-        const ch = d.chunk ?? {};
-        let node = cur();
-        if (!node || node.kind !== "assistant" || node.finalized) {
-          node = { kind: "assistant", blocks: [], streaming: true, finalized: false, step: st.step, turn: st.turn, turnStartAt: st.turnStart ?? undefined };
-          nodes.push(node);
-        }
-        node.streaming = true;
-        if (ch.type === "block-start") {
-          // Unknown block kinds must never masquerade as markdown text; they
-          // render as a bounded "unknown block" card like the Web UI's JSON view.
-          const kind = ch.blockType === "tool-call" ? "tool"
-            : ch.blockType === "text" || ch.blockType === "reasoning" ? ch.blockType : "other";
-          const text = kind === "other" ? `[未知内容块: ${ch.blockType ?? "?"}]` : "";
-          node.blocks[ch.index ?? 0] = { kind, text, args: kind === "tool" ? "" : undefined, streaming: true, startedAt: event.time ?? Date.now() };
-        } else if (ch.type === "text-delta") {
-          // TTFT anchor: the first streamed token of the step.
-          if (st.firstTokenAt === undefined) st.firstTokenAt = event.time ?? Date.now();
-          const b = node.blocks[ch.index ?? 0];
-          // 0.1.5's live StreamChunk names the fragment `text` (the legacy
-          // fixture vocabulary called it `delta`); accept both so the follow
-          // stream's assistant-stream chunks render unchanged.
-          if (b) b.text = (b.text ?? "") + (ch.delta ?? ch.text ?? "");
-        } else if (ch.type === "usage") {
-          st.lastUsage = ch.usage ?? null;
-        } else if (ch.type === "reasoning-delta") {
-          const b = node.blocks[ch.index ?? 0];
-          if (b) b.text = (b.text ?? "") + (ch.text ?? "");
-        } else if (ch.type === "tool-call-delta") {
-          const b = node.blocks[ch.index ?? 0];
-          if (b) {
-            if (ch.name !== undefined) b.name = ch.name;
-            if (ch.id !== undefined) b.callId = ch.id;
-            if (ch.argumentsDelta !== undefined) b.args = (b.args ?? "") + ch.argumentsDelta;
-          }
-        } else if (ch.type === "block-end") {
-          const b = node.blocks[ch.index ?? 0];
-          if (b) { b.streaming = false; b.endedAt = event.time ?? b.endedAt; }
-        }
-        break;
-      }
-      case "tool/call": {
-        const callId = d.callId;
-        // Refresh the block the streaming/assistant path already emitted for
-        // this callId (authoritative name/args/view win), rather than deduping
-        // it away or minting a duplicate — one card per call, always.
-        let block = null;
-        for (const nd of nodes) {
-          if (nd.kind !== "assistant") continue;
-          block = nd.blocks.find((b) => b.kind === "tool" && b.callId === callId);
-          if (block) break;
-        }
-        if (block) {
-          if (d.name !== undefined) block.name = d.name;
-          if (d.arguments !== undefined) block.args = d.arguments;
-          if (view?.view !== undefined) block.view = view.view;
-          block.result = null;
-          if (block.startedAt === undefined) block.startedAt = event.time ?? Date.now();
-          break;
-        }
-        let node = cur();
-        if (!node || node.kind !== "assistant") {
-          node = { kind: "assistant", blocks: [], streaming: true, finalized: false, step: st.step, turn: st.turn, turnStartAt: st.turnStart ?? undefined };
-          nodes.push(node);
-        }
-        node.blocks.push({ kind: "tool", name: d.name, args: d.arguments, callId, view: view?.view, result: null, subCalls: [], startedAt: event.time ?? Date.now() });
-        break;
-      }
-      case "tool/code-dispatch-start": {
-        addDispatch(nodes, d, event, false);
-        break;
-      }
-      case "tool/code-dispatch": {
-        addDispatch(nodes, d, event, true);
-        break;
-      }
-      case "tool/result": {
-        const callId = d.message?.source?.callId;
-        const text = partsToText(d.message?.content);
-        const node = nodes.findLast((nd) => nd.kind === "assistant" && nd.blocks.some((b) => b.kind === "tool" && b.callId === callId));
-        let block = node?.blocks.find((b) => b.kind === "tool" && b.callId === callId);
-        if (!block) {
-          // the callId did not match (missed tool/call in the loaded window):
-          // attach to the most recent tool block still awaiting a result —
-          // otherwise a SUCCESSFUL bash renders as a red failure label
-          outer:
-          for (let ni = nodes.length - 1; ni >= 0; ni--) {
-            const nd = nodes[ni];
-            if (nd.kind !== "assistant") continue;
-            for (const b of nd.blocks ?? []) {
-              if (b.kind === "tool" && b.result == null) { block = b; break outer; }
-            }
-          }
-        }
-        if (block) {
-          block.result = text ?? (prettyJson(JSON.stringify(d)) ?? JSON.stringify(d)).slice(0, 400);
-          if (view?.view !== undefined) block.resultView = view.view;
-          block.isError = d.message?.content?.some?.((p) => p?.isError === true) || !!d.error;
-          block.error = d.error;
-          block.endedAt = event.time ?? Date.now();
-        }
-        break;
-      }
-      case "turn/start": {
-        st.turnStart = event.time ?? Date.now();
-        st.turn = d.turn ?? st.turn;
-        // One global turn marker is independent of whether the model has begun
-        // reasoning or invoked any tool, so the deep-diving clock never blinks.
-        const stale = [...nodes].reverse().find((n) => n.kind === "turn-progress" && n.streaming);
-        if (stale) { stale.streaming = false; stale.endedAt = st.turnStart; stale.incomplete = true; }
-        nodes.push({ kind: "turn-progress", turn: d.turn, startedAt: st.turnStart, streaming: true });
-        break;
-      }
-      case "turn/end": {
-        const end = event.time ?? Date.now();
-        const turn = d.turn ?? st.turn;
-        let progress = [...nodes].reverse().find((n) => n.kind === "turn-progress" && n.turn === turn && n.streaming);
-        // A paged window or reconnect may contain turn/end without its start;
-        // never leave a stale prior timer running, and synthesize a bounded
-        // completed marker only when the end event carries usable timing.
-        if (!progress) progress = [...nodes].reverse().find((n) => n.kind === "turn-progress" && n.streaming);
-        if (progress) { progress.streaming = false; progress.endedAt = end; progress.reason = d.reason; }
-        const node = [...nodes].reverse().find((n) => n.kind === "assistant");
-        if (node && st.turnStart !== undefined) node.turnMs = Math.max(0, end - st.turnStart);
-        // Per-turn metrics from per-step readings (web parity): TTFT of the
-        // first step, decode window and output tokens where both ends exist.
-        const readings = nodes.filter((n) => n.kind === "assistant" && n.turn === turn && n.timing);
-        if (readings.length) {
-          const first = readings.reduce((a, b) => ((b.step ?? Infinity) < (a.step ?? Infinity) ? b : a));
-          const ttft = first.timing.firstTokenTime != null ? Math.max(0, first.timing.firstTokenTime - first.timing.stepStartTime) : null;
-          let decodeMs = 0, tokens = 0;
-          for (const r of readings) {
-            if (r.timing.firstTokenTime != null && r.timing.completedTime != null) decodeMs += Math.max(0, r.timing.completedTime - r.timing.firstTokenTime);
-            const out = Number(r.usage?.outputTokens ?? r.usage?.output ?? NaN);
-            if (Number.isFinite(out)) tokens += out;
-          }
-          const metrics = { ttftMs: ttft, decodeMs: decodeMs > 0 ? decodeMs : null, tokens: tokens > 0 ? tokens : null, tokPerSec: tokens > 0 && decodeMs > 0 ? tokens / (decodeMs / 1000) : null, turnMs: node?.turnMs ?? null };
-          if (ttft != null || metrics.tokens != null || metrics.tokPerSec != null) {
-            const target = readings.reduce((a, b) => ((a.step ?? -1) < (b.step ?? -1) ? b : a));
-            if (target) target.turnMetrics = metrics;
-          }
-        }
-        const reason = d.reason?.kind;
-        if (reason === "error") nodes.push({ kind: "turn-error", text: d.reason?.error?.message ?? "模型请求失败", code: d.reason?.error?.code });
-        else if (reason === "max-tokens") nodes.push({ kind: "turn-max-tokens", text: "已达到本轮最大输出 token 限制；内容已保留，发送『继续』可让模型接着输出" });
-        else if (["cancelled", "interrupted", "aborted"].includes(reason)) {
-          for (const assistant of nodes) for (const block of assistant.kind === "assistant" ? assistant.blocks ?? [] : []) if (block.kind === "tool" && block.result == null) block.stopped = true;
-          nodes.push({ kind: "system", text: "■ 本轮已停止" });
-        } else if (reason === "blocked") nodes.push({ kind: "system", text: "⚠ 本轮已阻塞" });
-        st.turnStart = null;
-        break;
-      }
-      case "llm/retry": {
-        nodes.push({ kind: "retry", turn: d.turn, attempt: d.attempt, status: "scheduled", text: d.failure?.message ?? d.error?.message ?? "模型请求失败", delayMs: d.delayMs });
-        break;
-      }
-      case "llm/retry-started": {
-        const retry = [...nodes].reverse().find((n) => n.kind === "retry" && (d.turn == null || n.turn === d.turn));
-        if (retry) retry.status = "started";
-        else nodes.push({ kind: "retry", turn: d.turn, attempt: d.attempt, status: "started", text: "模型请求正在重试" });
-        break;
-      }
-      case "step/end": {
-        const node = cur();
-        if (node && node.kind === "assistant") {
-          node.streaming = false;
-          node.finalized = true;
-          // a missed block-end must not leave a forever-running timer
-          for (const b of node.blocks ?? []) {
-            b.streaming = false;
-            if (b.endedAt === undefined) b.endedAt = event.time ?? Date.now();
-          }
-          // Per-step timing/usage (web parity): TTFT + decode window + output tokens.
-          if (st.stepStartAt !== undefined) {
-            node.timing = { stepStartTime: st.stepStartAt, firstTokenTime: st.firstTokenAt ?? null, completedTime: event.time ?? Date.now() };
-            if (st.lastUsage !== undefined) node.usage = st.lastUsage;
-          }
-        }
-        st.firstTokenAt = undefined;
-        st.lastUsage = undefined;
-        st.stepStartAt = undefined;
-        break;
-      }
-      case "session/title": {
-        nodes.push({ kind: "title", text: d.title ?? "" });
-        break;
-      }
-      case "compaction": {
-        nodes.push({ kind: "system", text: "⟳ " + (d.message ?? d.reason ?? "上下文压缩") });
-        break;
-      }
-      case "command/run": {
-        nodes.push({ kind: "command", commandId: d.commandId, text: `/${d.name}${d.args ?? ""}`, status: "running" });
-        break;
-      }
-      case "command/done": {
-        const command = [...nodes].reverse().find((n) => n.kind === "command" && n.commandId === d.commandId);
-        if (command) { command.status = d.kind; command.detail = d.text; }
-        else nodes.push({ kind: "command", commandId: d.commandId, text: "命令", status: d.kind, detail: d.text });
-        break;
-      }
-      case "agent/inbox/spliced": {
-        for (const message of d.inserted ?? []) {
-          if (message.source?.kind !== "user") continue;
-          const text = partsToText(message.content);
-          // next-turn entries belong to the transient queue dock, not the
-          // durable transcript. Only next-step is actual steering history.
-          if (text != null && d.target === "next-step") nodes.push({ kind: "steering", text, id: message.id, source: message.source });
-        }
-        break;
-      }
-      default: {
-        // known benign control events: silently ignored
-        const KNOWN = new Set(["todo/write", "goal/change", "plan/mode", "request/header", "request/context", "permission/preset",
-          "sandbox/mode", "approval/policy", "session/title-llm-request", "session/end-seed"]);
-        if (!KNOWN.has(event.type) && !SEEN_TYPES.has(event.type)) {
-          SEEN_TYPES.add(event.type);
-          log(`[chat] unknown event type: ${event.type}`);
-        }
-      }
-    }
-}
-
-/** Re-derive the whole node list from a complete event window (open/poll). */
-export function nodeForEvents(events, log) {
-  const nodes = [];
-  const state = { step: null };
-  for (const { event, view } of events) {
-    const before = nodes.length;
-    applyEvent(nodes, event, view, log, state);
-    // Durable search/jump anchor: the event that created each derived node.
-    const seq = event?.seq;
-    if (Number.isFinite(seq)) {
-      if (nodes.length > before) {
-        // The event appended one or more sibling nodes: never leak its seq into
-        // the previous sibling (that would make search jumps land one early).
-        for (let i = before; i < nodes.length; i++) {
-          if (nodes[i].firstSeq == null) nodes[i].firstSeq = seq;
-          nodes[i].lastSeq = seq;
-        }
-      }
-      // Mutation-only events keep the node's original anchor. A later tool
-      // result or turn/end may mutate a non-tail node, so assigning that seq to
-      // the array tail would create another false jump range.
-    }
-  }
-  return nodes;
-}
-
-const SEEN_TYPES = new Set();
-
 // Live-update cadences. The `session/follow` stream is the primary transcript
 // path; the tail poll stays as a slow reconciliation net while it is healthy and
 // keeps its original per-tick cadence when it is not (legacy host, dead mux).
@@ -823,194 +529,7 @@ const FOLLOW_SAFETY_POLL_MS = 15000;
 const LIST_REFRESH_FOCUSED_MS = 2000;
 const LIST_REFRESH_MS = 5000;
 
-function partsToImages(content) {
-  if (!Array.isArray(content)) return null;
-  const refs = [];
-  const walk = (arr) => {
-    for (const p of arr) {
-      if (!p || typeof p !== "object") continue;
-      if (p.type === "image" && p.attachment && typeof p.attachment === "object") refs.push(p.attachment);
-      else if (Array.isArray(p.content)) walk(p.content);
-    }
-  };
-  walk(content);
-  return refs.length ? refs : null;
-}
-
-function partsToText(content) {
-  if (!Array.isArray(content)) return typeof content === "string" ? content : null;
-  const texts = [];
-  const walk = (arr) => {
-    for (const p of arr) {
-      if (!p || typeof p !== "object") continue;
-      if (p.type === "text" && typeof p.text === "string") texts.push(p.text);
-      else if (Array.isArray(p.content)) walk(p.content);
-    }
-  };
-  walk(content);
-  return texts.length ? texts.join("\n") : null;
-}
-
-// ---- Nested code-dispatch (run_code sub-tool calls) ----
-// A run_code tool call can itself dispatch sub-tools (bash/read/…), which may
-// nest. The host streams `tool/code-dispatch-start` (a sub-call began) and
-// `tool/code-dispatch` (that sub-call settled) with a rootCallId → parentCallId
-// → subCallId linkage. We fold those into the parent tool block's subCalls
-// tree, bounded so a malformed/deep stream cannot blow up the terminal render.
-
-const DISPATCH_MAX_DEPTH = 16;     // max nesting depth (tool block = depth 0)
-const DISPATCH_MAX_NODES = 128;    // max total sub-dispatch nodes per tool call
-const DISPATCH_RESULT_MAX = 4000;  // max result text chars kept per sub-dispatch
-const DISPATCH_RENDER_LINES = 400; // max rendered lines for one tool's sub-tree
-
-/** Find the tool block whose callId matches (search newest assistant first). */
-function findToolBlock(nodes, callId) {
-  for (let ni = nodes.length - 1; ni >= 0; ni--) {
-    const nd = nodes[ni];
-    if (nd.kind !== "assistant") continue;
-    for (let bi = (nd.blocks ?? []).length - 1; bi >= 0; bi--) {
-      const b = nd.blocks[bi];
-      if (b.kind === "tool" && b.callId === callId) return b;
-    }
-  }
-  return null;
-}
-
-/** Total number of sub-dispatch nodes in a tool block's tree. */
-function countDispatch(block) {
-  let n = 0;
-  const stack = [...(block.subCalls ?? [])];
-  while (stack.length) {
-    const c = stack.pop();
-    n++;
-    if (c.subCalls?.length) stack.push(...c.subCalls);
-  }
-  return n;
-}
-
-/** Visit every sub-dispatch node under a node's tool blocks (pre-order-ish). */
-function forEachDispatch(node, fn) {
-  for (const b of node.blocks ?? []) {
-    if (b.kind !== "tool") continue;
-    const stack = [...(b.subCalls ?? [])];
-    while (stack.length) {
-      const c = stack.pop();
-      fn(c, b);
-      if (c.subCalls?.length) stack.push(...c.subCalls);
-    }
-  }
-}
-
-/** Locate a sub-dispatch node by callId within one tool block's tree. */
-function findDispatchInTree(block, callId) {
-  const stack = [{ children: block.subCalls ?? [], depth: 0 }];
-  while (stack.length) {
-    const frame = stack.pop();
-    for (let i = 0; i < frame.children.length; i++) {
-      const child = frame.children[i];
-      const depth = frame.depth + 1;
-      if (child.callId === callId) return { child, container: frame.children, index: i, depth };
-      if (child.subCalls?.length) stack.push({ children: child.subCalls, depth });
-    }
-  }
-  return null;
-}
-
-/** Find a dispatch parent by callId (the tool block itself counts as depth 0),
- *  returning the node plus its depth and ancestor callIds for cycle checks. */
-function findDispatchParent(block, parentCallId) {
-  if (block.callId === parentCallId) return { node: block, depth: 0, ancestors: [] };
-  const stack = [{ node: block, children: block.subCalls ?? [], depth: 0, ancestors: [] }];
-  while (stack.length) {
-    const frame = stack.pop();
-    for (let i = 0; i < frame.children.length; i++) {
-      const child = frame.children[i];
-      const depth = frame.depth + 1;
-      const ancestors = [...frame.ancestors, frame.node.callId];
-      if (child.callId === parentCallId) return { node: child, depth, ancestors };
-      if (child.subCalls?.length) stack.push({ node: child, children: child.subCalls, depth, ancestors });
-    }
-  }
-  return null;
-}
-
-/** The root tool block a dispatch event targets: exact rootCallId match, else
- *  the most recent tool block (prefer one still awaiting its result). */
-function locateDispatchRoot(nodes, rootCallId) {
-  if (rootCallId != null) {
-    const exact = findToolBlock(nodes, rootCallId);
-    if (exact) return exact;
-  }
-  const scan = (wantPending) => {
-    for (let ni = nodes.length - 1; ni >= 0; ni--) {
-      const nd = nodes[ni];
-      if (nd.kind !== "assistant") continue;
-      for (let bi = (nd.blocks ?? []).length - 1; bi >= 0; bi--) {
-        const b = nd.blocks[bi];
-        if (b.kind === "tool" && (!wantPending || b.result == null)) return b;
-      }
-    }
-    return null;
-  };
-  return scan(true) ?? scan(false);
-}
-
-function dispatchArgs(d) {
-  if (d.arguments === undefined || d.arguments === null) return "";
-  return typeof d.arguments === "string" ? d.arguments : JSON.stringify(d.arguments);
-}
-
-/** Fill a dispatch node with the settle payload of a tool/code-dispatch event. */
-function settleDispatch(node, d, event) {
-  if (d.name !== undefined) node.name = d.name;
-  if (d.arguments !== undefined) node.args = dispatchArgs(d);
-  node.content = d.content ?? null;
-  node.isError = d.isError === true || !!d.error;
-  node.error = d.error ?? null;
-  const text = partsToText(d.content);
-  node.result = text != null ? String(text).slice(0, DISPATCH_RESULT_MAX)
-    : (node.isError ? String(d.error?.message ?? "错误").slice(0, DISPATCH_RESULT_MAX) : "");
-  node.endedAt = event.time ?? node.endedAt ?? Date.now();
-}
-
-/** Apply one code-dispatch event onto the tree rooted at its tool block. */
-function addDispatch(nodes, d, event, settle) {
-  const subCallId = typeof d.subCallId === "string" && d.subCallId !== "" ? d.subCallId : null;
-  if (subCallId == null) return;
-  const block = locateDispatchRoot(nodes, typeof d.rootCallId === "string" && d.rootCallId !== "" ? d.rootCallId : null);
-  if (!block) return;
-  if (!Array.isArray(block.subCalls)) block.subCalls = [];
-
-  const existing = findDispatchInTree(block, subCallId)?.child;
-  if (existing) {
-    if (settle) settleDispatch(existing, d, event);
-    return;
-  }
-
-  const parent = findDispatchParent(block, typeof d.parentCallId === "string" && d.parentCallId !== "" ? d.parentCallId : block.callId);
-  const parentNode = parent ? parent.node : block;
-  const depth = parent ? parent.depth + 1 : 1;
-  if (depth > DISPATCH_MAX_DEPTH) return;                       // depth guard
-  if (subCallId === parentNode.callId) return;                  // self-loop
-  if (parent?.ancestors?.includes(subCallId)) return;           // cycle
-  if (countDispatch(block) >= DISPATCH_MAX_NODES) return;       // volume guard
-  if (findDispatchInTree(block, subCallId)) return;             // duplicate under another parent
-
-  const node = {
-    kind: "dispatch", callId: subCallId, name: d.name, args: dispatchArgs(d),
-    result: null, content: null, isError: false, error: null,
-    startedAt: event.time ?? Date.now(), endedAt: null, subCalls: [],
-  };
-  if (!Array.isArray(parentNode.subCalls)) parentNode.subCalls = [];
-  parentNode.subCalls.push(node);
-  if (settle) settleDispatch(node, d, event);
-}
-
-// ---- image attachment input: @/abs/path.png tokens in the message ----
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
-const MEDIA_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
-
-/** Parse "@path" tokens; returns {parts, images, errors} where parts mix text/image. */
+/** Read a supported clipboard image using the Wayland provider. */
 export function clipboardImageFromWayland(run = spawnSync) {
   const types = run("wl-paste", ["--list-types"], { encoding: "utf8" });
   if (types.status !== 0) return null;
@@ -1029,365 +548,7 @@ export function clipboardImageFromWayland(run = spawnSync) {
   return { mediaType: actual, data: b.toString("base64"), name: `clipboard-${Date.now()}.${ext}`, bytes: b.length };
 }
 
-export function buildPromptParts(text, { readFile = null } = {}) {
-  const parts = [];
-  const images = [];
-  const errors = [];
-  const re = /@([^\s@]+)/g;
-  let last = 0;
-  let m;
-  while ((m = re.exec(text)) !== null) {
-    const path = m[1];
-    const ext = IMAGE_EXT.exec(path);
-    if (!ext) continue; // not an image path → leave as plain text
-    const mediaType = MEDIA_TYPES[ext[1].toLowerCase()];
-    if (!mediaType) continue;
-    try {
-      const data = readFile(path);
-      if (data === null) throw new Error("文件不存在");
-      parts.push({ type: "text", text: text.slice(last, m.index) });
-      parts.push({ type: "image", mediaType, data, name: path.split("/").pop() });
-      images.push(path);
-      last = m.index + m[0].length;
-    } catch (e) {
-      errors.push(`${path}: ${e.message}`);
-    }
-  }
-  parts.push({ type: "text", text: text.slice(last) });
-  return { parts, images, errors };
-}
-
-// ---- SidebarTree: web-style workspace(folder) → session(file) tree, collapsible ----
-
-class SidebarTree extends Widget {
-  constructor(app) {
-    super({ x: 0, y: 0, w: 30, h: app.screen.h - 1 });
-    this.app = app;
-    this.groups = [];          // [{ kind:'group', key, title, path, workspaceId, collapsed, sessions: [...] }]
-    this.rows = [];            // flattened rows: { kind:'group'|'session', group?, session? }
-    this.scrollY = 0;
-    this.sel = 0;
-    this.focused = false;
-    this.collapsed = new Set(); // group keys
-    this.preview = { open: false, sessionId: null, title: "", lines: [], loading: false, error: null };
-    this.previewToken = 0;
-  }
-  setData(workspaces, sessions, archivedIds, currentSessionId) {
-    const archived = new Set(archivedIds ?? []);
-    // Blank drafts and durable subagent children are not root navigation rows.
-    // Subagents belong in Ctrl+J/Ctrl+A; listing them under 未分组 leaks the
-    // implementation's child Sessions into the user's conversation library.
-    // Keep the currently-open id visible only for an ordinary root draft.
-    const visible = (s) => s.origin !== "subagent" && (!s.blank || s.sessionId === currentSessionId);
-    const byId = new Map(sessions.map((s) => [s.sessionId, s]));
-    const groups = [];
-    const accounted = new Set();
-    for (const ws of workspaces) {
-      const members = [];
-      for (const id of ws.sessionIds ?? []) {
-        const s = byId.get(id);
-        if (s === undefined || archived.has(id) || !visible(s)) continue;
-        accounted.add(id);
-        members.push(s);
-      }
-      groups.push({
-        kind: "group", key: `ws:${ws.workspaceId}`, title: ws.title, path: ws.path,
-        workspaceId: ws.workspaceId, sessions: members,
-      });
-    }
-    const stray = sessions.filter((s) => !accounted.has(s.sessionId) && !archived.has(s.sessionId) && visible(s));
-    if (stray.length > 0) {
-      groups.push({ kind: "group", key: "ws:", title: "未分组", path: null, workspaceId: null, sessions: stray });
-    }
-    // groups default to expanded; explicit collapses persist across refreshes
-    this.groups = groups;
-    this.#flatten();
-    this.sel = Math.min(this.sel, Math.max(0, this.rows.length - 1));
-    this.scrollY = Math.max(0, Math.min(this.scrollY, this.maxScroll()));
-    this.#scrollToSel();
-    this.app.redraw();
-  }
-  #flatten() {
-    const rows = [];
-    for (const g of this.groups) {
-      rows.push({ kind: "group", group: g });
-      if (!this.collapsed.has(g.key)) {
-        for (const sess of g.sessions) rows.push({ kind: "session", group: g, session: sess });
-      }
-    }
-    this.rows = rows;
-  }
-  toggle(group) {
-    if (this.collapsed.has(group.key)) this.collapsed.delete(group.key);
-    else this.collapsed.add(group.key);
-    this.#flatten();
-    this.sel = Math.min(this.sel, Math.max(0, this.rows.length - 1));
-    this.scrollY = Math.max(0, Math.min(this.scrollY, this.maxScroll()));
-    this.#scrollToSel();
-  }
-  collapseAll() { for (const g of this.groups) this.collapsed.add(g.key); this.#flatten(); this.sel = Math.min(this.sel, Math.max(0, this.rows.length - 1)); this.scrollY = Math.max(0, Math.min(this.scrollY, this.maxScroll())); this.#scrollToSel(); }
-  expandAll() { this.collapsed.clear(); this.#flatten(); this.sel = Math.min(this.sel, Math.max(0, this.rows.length - 1)); this.scrollY = Math.max(0, Math.min(this.scrollY, this.maxScroll())); this.#scrollToSel(); }
-  #rowTitle(sess) {
-    return sess.projections?.values?.title ?? (sess.blank ? "（空白会话）" : sess.sessionId.slice(0, 8));
-  }
-  render(screen) {
-    screen.fillRect(this.x, this.y, this.x + this.w - 1, this.y + this.h - 1, " ", {});
-    const w = this.w - 1;
-    // Header itself becomes the pane-focus badge. When focused, chat/trajectory
-    // tabs deliberately relinquish their highlight to this label.
-    screen.text(this.x, this.y, truncate("▣ 工作区", w - 2), { fg: this.focused ? T.SELFG : T.ACCENT, bg: this.focused ? T.ACCENT : -1, attrs: 1 });
-    screen.hline(this.x, this.x + w, this.y + 1, "─", { fg: T.BORDER });
-    const listTop = this.y + 2;
-    for (let i = 0; i < this.h - 2; i++) {
-      const idx = this.scrollY + i;
-      const row = this.rows[idx];
-      const y = listTop + i;
-      if (!row) { screen.hline(this.x, this.x + w, y, " ", {}); continue; }
-      const sel = idx === this.sel;
-      if (row.kind === "group") {
-        const g = row.group;
-        const open = !this.collapsed.has(g.key);
-        const hasRun = g.sessions.some((s) => s.running);
-        screen.text(this.x, y, truncate(`${open ? "▾" : "▸"} ${g.title} (${g.sessions.length})`, w - 2),
-          { fg: sel && this.focused ? K.BOLD : K.DIM, bg: sel && this.focused ? K.MENUSEL : -1, attrs: sel && this.focused ? 1 : 0 });
-        if (hasRun) screen.text(this.x + w - 1, y, "●", { fg: K.OK, bg: sel && this.focused ? K.MENUSEL : -1 });
-      } else {
-        const s = row.session;
-        const indent = "  ";
-        const badge = s.running ? "●" : s.blank ? "○" : " ";
-        const title = truncate(this.#rowTitle(s), w - 4);
-        const segs = [
-          { t: indent + badge + " ", fg: s.running ? K.OK : K.FAINT, bg: sel && this.focused ? K.MENUSEL : -1 },
-          { t: title, fg: sel && this.focused ? K.BOLD : K.TXT, bg: sel && this.focused ? K.MENUSEL : -1, attrs: sel && this.focused ? 1 : 0 },
-        ];
-        let px = this.x;
-        for (const seg of segs) {
-          const tx = truncate(seg.t, this.x + w - px);
-          screen.text(px, y, tx, {
-            fg: seg.fg, bg: seg.bg ?? -1, attrs: seg.attrs ?? 0,
-          });
-          px += strWidth(tx);
-        }
-      }
-    }
-    // scrollbar (below the 2-row header)
-    const listH = this.h - 2;
-    if (this.rows.length > listH) {
-      const total = Math.max(1, this.rows.length);
-      const thumbH = Math.max(1, Math.floor(listH * listH / total));
-      const thumbY = Math.floor((listH - 2) * this.scrollY / Math.max(1, this.rows.length - listH));
-      for (let i = 0; i < listH; i++) {
-        const inThumb = i >= 1 + thumbY && i < 1 + thumbY + thumbH;
-        const inTrack = i >= 1 && i < listH - 1;
-        screen.put(this.x + this.w - 1, this.y + 2 + i, inThumb ? "█" : inTrack ? "░" : " ", { fg: inThumb ? K.SCROLLTHUMB : K.SCROLLTRACK });
-      }
-    }
-  }
-  maxScroll() { return Math.max(0, this.rows.length - (this.h - 2)); }
-  scroll(dy) { this.scrollY = Math.max(0, Math.min(this.maxScroll(), this.scrollY + dy)); }
-  #scrollToSel() {
-    if (this.sel < this.scrollY) this.scrollY = this.sel;
-    else if (this.sel >= this.scrollY + this.h - 2) this.scrollY = this.sel - (this.h - 2) + 1;
-  }
-  move(delta) {
-    if (this.rows.length === 0) return false;
-    const next = wrapIndex(this.sel + delta, this.rows.length);
-    this.sel = next;
-    this.#scrollToSel();
-    return true;
-  }
-  currentRow() { return this.rows[this.sel] ?? null; }
-  #menuFor(row) {
-    if (!row) return [
-      { label: "新建工作区…", action: () => this.app.addWorkspace() },
-      { label: "新建会话", action: () => this.app.newSessionIn(null) },
-    ];
-    if (row.kind === "session") return null;
-    const items = [
-      { label: "新建会话", action: () => this.app.newSessionIn(row.group) },
-      { label: "新建工作区…", action: () => this.app.addWorkspace() },
-      { label: "折叠全部", action: () => { this.collapseAll(); this.app.redraw(); } },
-      { label: "展开全部", action: () => { this.expandAll(); this.app.redraw(); } },
-    ];
-    if (row.group.workspaceId) {
-      items.push({ label: "重命名工作区", action: () => this.app.renameWorkspace(row.group) });
-      items.push({ label: "删除工作区…", action: () => this.app.deleteWorkspace(row.group) });
-    }
-    return items;
-  }
-  openCurrentMenu() {
-    const row = this.currentRow();
-    const ev = { x: this.x + 2, y: this.y + 2 + Math.max(0, this.sel - this.scrollY) };
-    if (row?.kind === "session") this.app.sessionMenu({ data: row.session }, ev);
-    else this.app.openMenu(this.#menuFor(row), ev);
-    return true;
-  }
-  onMouse(ev) {
-    if (ev.kind === "wheel-up") { this.scroll(-3); return true; }
-    if (ev.kind === "wheel-down") { this.scroll(3); return true; }
-    if (ev.kind === "press" && ev.button === 0) {
-      const idx = this.scrollY + (ev.y - this.y - 2);
-      const row = this.rows[idx];
-      if (!row) return false;
-      this.sel = idx;
-      if (row.kind === "group") {
-        this.toggle(row.group);
-        this.app.redraw();
-      } else {
-        this.app.openSession(row.session.sessionId);
-      }
-      return true;
-    }
-    if (ev.kind === "press" && ev.button === 2) {
-      const idx = this.scrollY + (ev.y - this.y - 2);
-      const row = this.rows[idx];
-      if (!row) { this.app.openMenu(this.#menuFor(null), ev); return true; }
-      this.sel = idx;
-      if (row.kind === "session") this.app.sessionMenu({ data: row.session }, ev);
-      else this.app.openMenu(this.#menuFor(row), ev);
-      return true;
-    }
-    return false;
-  }
-  /** Attached preview card (not a modal): p toggles it (Tab switched to the
-   *  window toggle); it never steals focus — ↑/↓ still moves the tree and the
-   *  card follows the selection. */
-  #togglePreview() {
-    const row = this.currentRow();
-    if (!row || row.kind !== "session") return;
-    if (this.preview.open && this.preview.sessionId === row.session.sessionId) {
-      this.preview.open = false;
-      this.app.redraw();
-      return;
-    }
-    this.preview.open = true;
-    void this.#refreshPreview(row.session, true);
-  }
-  /** Load the preview for a session (token-guarded, throttled at 250ms). */
-  async #refreshPreview(session, force = false) {
-    const app = this.app;
-    const token = ++this.previewToken;
-    this.preview.sessionId = session.sessionId;
-    this.preview.title = session.title ?? session.sessionId.slice(0, 8);
-    this.preview.loading = true;
-    this.preview.error = null;
-    this.preview.lines = [];
-    app.redraw();
-    try {
-      const res = await app.api.call("session.history", { sessionId: session.sessionId, maxMessages: 12 });
-      if (token !== this.previewToken) return; // stale
-      const lines = [];
-      for (const item of (res?.events ?? [])) {
-        const ev = item?.event ?? item;
-        const event = ev?.event ?? ev;
-        const type = event?.type ?? ev?.type;
-        const data = event?.data ?? ev?.data ?? {};
-        if (type === "user/message") {
-          const d = data.message ?? data;
-          const text = partsToText(data.content ?? d.content ?? []).replace(/\s+/g, " ").trim();
-          lines.push(["你", truncate(text || data.id || "（无文本）", 28)]);
-        } else if (type === "assistant/message") {
-          const d = data.message ?? data;
-          const text = partsToText(d.content ?? []).replace(/\s+/g, " ").trim();
-          lines.push(["AI", truncate(text || "（无文本）", 28)]);
-        } else if (type === "tool/call") {
-          const name = (data.call ?? data).name ?? data.name ?? "tool";
-          lines.push(["⚙", truncate(String(name), 28)]);
-        }
-      }
-      this.preview.lines = lines;
-    } catch (e) {
-      if (token === this.previewToken) this.preview.error = e.message;
-    }
-    if (token === this.previewToken) { this.preview.loading = false; app.redraw(); }
-  }
-
-  onKey(ev) {
-    if (ev.type !== "key") return false;
-    switch (ev.name) {
-      case "up":
-        if (this.move(-1)) { if (this.preview.open) { const r = this.currentRow(); if (r?.kind === "session") void this.#refreshPreview(r.session); } return true; }
-        return false;
-      case "down":
-        if (this.move(1)) { if (this.preview.open) { const r = this.currentRow(); if (r?.kind === "session") void this.#refreshPreview(r.session); } return true; }
-        return false;
-      case "pgup": this.scroll(-this.h); return true;
-      case "pgdn": this.scroll(this.h); return true;
-      case "home": this.sel = 0; this.#scrollToSel(); return true;
-      case "end": this.sel = Math.max(0, this.rows.length - 1); this.#scrollToSel(); return true;
-      case "enter": {
-        const row = this.currentRow();
-        if (!row) return false;
-        if (row.kind === "group") { this.toggle(row.group); this.app.redraw(); }
-        else { this.preview.open = false; this.app.openSession(row.session.sessionId); } // pane focus intentionally stays here
-        return true;
-      }
-      case "left": {
-        if (ev.ctrl) return false;
-        const row = this.currentRow();
-        if (row?.kind === "group" && !this.collapsed.has(row.group.key)) { this.toggle(row.group); this.app.redraw(); return true; }
-        if (row?.kind === "session") { this.sel = this.rows.findLastIndex((r, i) => i <= this.sel && r.kind === "group"); this.#scrollToSel(); return true; }
-        return false;
-      }
-      case "right": {
-        if (ev.ctrl) return false;
-        const row = this.currentRow();
-        if (row?.kind === "group" && this.collapsed.has(row.group.key)) { this.toggle(row.group); this.app.redraw(); return true; }
-        if (row?.kind === "group") { this.sel = Math.min(this.rows.length - 1, this.sel + 1); this.#scrollToSel(); return true; }
-        return false;
-      }
-      case "char":
-        if (ev.ctrl && ev.key === "r") return this.openCurrentMenu();
-        if (ev.ctrl) return false;
-        // p (no ctrl): toggle the attached preview card (Tab now switches the
-        // focused window at the App layer, so the preview trigger moved here).
-        if (ev.key === "p") {
-          const row = this.currentRow();
-          if (row?.kind === "session") { this.#togglePreview(); return true; }
-          return false;
-        }
-        {
-          const sbHit = bindingMatchFor(ev, keyBindings(), false, SIDEBAR_BINDING_ORDER);
-          if (sbHit?.id === "insert") { this.app.focus(this.app.chat.input); this.app.redraw(); return true; }
-          if (sbHit?.id === "newSession") { const r = this.currentRow(); if (r?.kind === "group") this.app.newSessionIn(r.group); else this.app.newSession(); return true; }
-        }
-        if (ev.key === " ") {
-          const row = this.currentRow();
-          if (row?.kind === "group") { this.toggle(row.group); this.app.redraw(); return true; }
-          if (row?.kind === "session") {
-            const groupIndex = this.rows.findLastIndex((candidate, index) => index <= this.sel && candidate.kind === "group");
-            this.toggle(row.group); this.sel = Math.max(0, groupIndex); this.#scrollToSel(); this.app.redraw(); return true;
-          }
-          return false;
-        }
-        if (!ev.ctrl && (ev.key === "[" || ev.key === "]")) {
-          const r = this.currentRow();
-          if (r?.kind === "session") { this.app.moveSession(r.session, ev.key === "[" ? -1 : 1); return true; }
-          return false;
-        }
-        return false;
-    }
-    return false;
-  }
-}
-
 // ---- ChatView ----
-
-/** Slash commands offered by the input's candidate bar (Tab completes). */
-const SLASH_COMMANDS = [
-  { name: "/reload", desc: "重新载入界面（不重启进程）" },
-  { name: "/rewind", desc: "回退到某条提问之前（分支会话 + 原消息回填入输入框）" },
-  { name: "/btw", hint: "<问题>", desc: "侧问：不打断主回合的单轮问题（HoST 无通道时由 TUI 直连）" },
-  { name: "/restart", desc: "重启 TUI 加载新版本" },
-  { name: "/model", desc: "切换模型" },
-  { name: "/theme", desc: "切换配色主题" },
-  { name: "/permission", desc: "修改权限模式" },
-  { name: "/goal", desc: "查看当前目标" },
-  { name: "/compact", desc: "压缩较早对话历史" },
-  { name: "/export", desc: "导出当前会话日志" },
-  { name: "/feedback", desc: "提交会话反馈" },
-  { name: "/plan", desc: "进入或退出计划模式" },
-];
 
 export class ChatView extends Widget {
   constructor(opts) {
@@ -1422,10 +583,21 @@ export class ChatView extends Widget {
       x: this.x, y: this.y + this.h - 2, w: this.w, h: 1,
       multi: true, maxLines: 6, app: this.app, commands: SLASH_COMMANDS,
       bg: T.PANEL,
-      placeholder: "输入消息…（Shift+Enter/Ctrl+J 换行，Ctrl+L 展开，↑/↓ 历史，Tab 补全 / 命令 / 文件，Enter 发送）",
+      placeholder: "输入消息…",
       onEnter: (v) => this.send(v),
-      onChange: () => this.inputChanged(),
+      allowEmptyEnter: () => this.clipboardImages.length > 0 || this.attachments.some(a => a.receiptId || a.pending),
+      onChange: () => { this.inputChanged(); this.app.drafts?.changed(this.sessionId, this.input.value); },
     });
+    this.outbox = this.app.outbox ??= new Outbox(this.app);
+    this.input.manageHistory = true;
+    this.input.beforeEnter = value => {
+      if (isLocalCommand(value.trim())) return true;
+      if (!this.sessionId) { this.app.toast('会话尚未就绪，已保留输入'); return false; }
+      if (this.app.lastMainLeaf && this.app.lastMainLeaf.sessionId !== this.sessionId) { this.app.toast('窗口会话尚未就绪'); return false; }
+      if (this.attachments.some(item => item.pending)) { this.app.toast('正在上传，请稍后发送 · Ctrl+O 管理'); return false; }
+      if (this.attachments.some(item => item.binary)) { this.app.toast('有附件未能上传 · Ctrl+O 重试或移除，输入已保留'); return false; }
+      return true;
+    };
     this.contextNode = null;
     this.rebuildQueued = false;
     this.cache = new Map();   // node render cache: key → { lines, marks }
@@ -1678,7 +850,7 @@ export class ChatView extends Widget {
     return subagentRows + (this.todosVisible ? Math.min(todos.length, 6) + 2 : 2);
   }
 
-  divingNode() { return [...this.nodes].reverse().find((node) => node.kind === "turn-progress") ?? null; }
+  divingNode() { return this.nodes.findLast(node => node.kind === 'turn-progress') ?? null; }
   divingHeight() { return this.divingNode() ? 1 : 0; }
 
   inputChanged() {
@@ -1695,12 +867,18 @@ export class ChatView extends Widget {
   }
 
   resize(x, y, w, h) {
+    const reflow = this.view.w !== w || !this.lines.length || this.renderedNodes !== this.nodes;
     this.x = x; this.y = y; this.w = w; this.h = h;
+    this.input.w = w;
     const th = this.todoHeight(), dh = this.divingHeight(), ah = this.attachments.length ? 1 : 0;
     const ih = Math.min(this.input.height(), Math.max(1, h - th - dh - ah - 2));
     this.input.h = ih;
     this.view.x = x; this.view.y = y; this.view.w = w; this.view.h = Math.max(1, h - ih - th - dh - ah - 1);
     this.input.x = x; this.input.y = y + h - ih; this.input.w = w;
+    if (!reflow) {
+      this.view.scrollY = this.view.follow ? this.view.maxScroll() : Math.min(this.view.scrollY, this.view.maxScroll());
+      return;
+    }
     this.cache.clear();
     this.#rebuild();
   }
@@ -1718,6 +896,12 @@ export class ChatView extends Widget {
     this.hasMore = false;
     this.minSeq = null;
     this.cache.clear();
+    this.lastSeq = this.streamCursor = null;
+    this.earliestTime = null; this.stepState = { step:null };
+    this.input.commands = SLASH_COMMANDS;
+    this.title = this.app.sessions?.find(s => s.sessionId === sessionId)?.projections?.values?.title ?? '';
+    this.selStart = this.selEnd = this.selAnchor = this.selFocus = null;
+    this.#rebuild();
     this.app.setStatus(`加载会话 ${sessionId.slice(0, 8)}…`);
     try {
       const hist = await this.app.api.call("session.history", { sessionId, maxMessages });
@@ -1735,24 +919,26 @@ export class ChatView extends Widget {
         this.app.projections = { ...this.app.projections, ...hist.projections.values };
       }
     } catch (e) {
+      if (this.sessionId !== sessionId || this.app.sessionEpoch !== epoch) return;
       this.nodes = [{ kind: "system", text: `加载失败: ${e.message}` }];
     }
     // Host command directory feeds the / candidate bar (web parity): the Host
     // is the source of truth for slash commands; TUI-local commands stay as
     // fallback for names the Host does not declare.
-    if (typeof this.app.api?.rpcCall === "function") {
+    if (typeof this.app.api?.rpcCall === "function") void (async () => {
       try {
         const host = await this.app.api.rpcCall("commands/list", { agentId: sessionId });
-        if (this.sessionId === sessionId && Array.isArray(host)) {
+        if (this.sessionId === sessionId && this.app.sessionEpoch === epoch && Array.isArray(host)) {
           const hostNames = new Set(host.map((c) => "/" + c.name));
           this.input.commands = [
             ...host.map((c) => ({ name: "/" + c.name, desc: c.description ?? "", hint: c.input?.hint })),
             ...SLASH_COMMANDS.filter((c) => !hostNames.has(c.name)),
           ];
-          if (this.input.value.startsWith("/") && !this.input.value.includes(" ")) this.input.onChange?.();
+          if (this.input.value.startsWith("/") && !this.input.value.includes(" ")) this.inputChanged();
         }
       } catch { /* directory is best-effort; local commands remain */ }
-    }
+    })();
+    if (this.sessionId !== sessionId || this.app.sessionEpoch !== epoch) return;
     this.inputChanged();
     this.#rebuild();
     // Jump to the LIVE tail (the newest content) on open — the view would
@@ -1825,14 +1011,11 @@ export class ChatView extends Widget {
     this.flushRebuild(); // lineMap must reflect the current nodes array
     const top = this.view.scrollY;
     const qs = [];
-    for (let i = 0; i < this.nodes.length; i++) {
-      if (this.nodes[i]?.kind !== "user") continue;
-      let first = -1, last = -1;
-      for (let li = 0; li < this.lineMap.length; li++) {
-        if (this.lineMap[li]?.nodeIdx === i) { if (first < 0) first = li; last = li; }
-      }
-      if (first < 0) continue; // node outside the rendered window
-      qs.push({ first, last });
+    for (let li = 0; li < this.lineMap.length; li++) {
+      const i = this.lineMap[li]?.nodeIdx;
+      if (this.nodes[i]?.kind !== 'user') continue;
+      if (qs.at(-1)?.i === i) qs.at(-1).last = li;
+      else qs.push({i,first:li,last:li});
     }
     let target = null;
     if (dir < 0) {
@@ -1874,7 +1057,7 @@ export class ChatView extends Widget {
       }
       case "session/title": this.title = frame.title ?? this.title; this.queueRebuild(); break;
       case "session/jobs": {
-        this.running = (frame.jobs ?? []).some((j) => j.status === "running");
+        if (!this.app.api?.current) this.running = (frame.jobs ?? []).some((j) => j.status === "running");
         this.app.setJobs(frame.jobs ?? [], frame.sessionId);
         break;
       }
@@ -1885,121 +1068,81 @@ export class ChatView extends Widget {
     }
   }
 
-  pasteClipboardImage() {
+  pasteClipboardImage(fallback) {
     const acceptsImage = this.app.currentModel?.input?.includes?.("image") || this.app.currentModel?.input == null;
-    if (!acceptsImage) { this.app.toast("当前模型未声明图片输入能力"); return false; }
-    let image;
-    try { image = clipboardImageFromWayland(); } catch (e) { this.app.toast(`读取图片剪贴板失败: ${e.message}`); return false; }
-    if (!image) { this.app.toast("剪贴板中没有 PNG/JPEG/WebP/GIF 图片"); return false; }
-    image.id = `clip-${Date.now()}-${this.attachments.length}`;
-    image.local = false;
-    this.clipboardImages.push(image);
-    this.attachments.push(image);
-    this.inputChanged();
-    this.app.toast(`已添加图片 ${image.name} · ${Math.round(image.bytes / 1024)}KB（NORMAL Ctrl+O 管理）`);
+    if (!acceptsImage || fallback?.text) return false;
+    const sessionId = this.sessionId;
+    if (!sessionId) { this.app.toast('请等会话就绪后再粘贴图片'); return true; }
+    const { attachments, clipboardImages } = this;
+    const controller = new AbortController();
+    const item = { pending:true, controller, id:`clip-${Date.now()}-${attachments.length}`, name:'剪贴板', source:'clipboard' };
+    attachments.push(item); this.inputChanged();
+    void clipboardImage({signal:controller.signal}).then(image=>{
+      if (!image || controller.signal.aborted) return;
+      Object.assign(item,image,{pending:false}); clipboardImages.push(item);
+    }).catch(error=>{ item.failed = true; if (!controller.signal.aborted && this.sessionId === sessionId) this.app.toast(`剪贴板读取失败: ${error.message}`); })
+      .finally(()=>{
+        const i=attachments.indexOf(item);
+        if (item.pending && i>=0) attachments.splice(i,1);
+        if (this.sessionId !== sessionId) return;
+        if (i>=0 && item.pending && !item.failed && !controller.signal.aborted) this.app.toast('剪贴板中没有可读取的图片');
+        this.inputChanged();
+      });
     return true;
   }
 
   send(text) {
-    if (!this.sessionId) return;
     const trimmed = text.trim();
-    if (!trimmed.startsWith("/")) rememberPrompt(trimmed);
-    const hist = this.app.chat?.input?.history;
-    if (Array.isArray(hist)) this.app.chat.input.history = [trimmed, ...hist.filter((x) => x !== trimmed)].slice(0, 50);
+    if (trimmed === '/connect') { this.app.overlay = new ConnectionPanel(this.app); this.app.redraw(); return; }
+    if (trimmed === '/diff') { this.app.showDiffBuffer(); return; }
+    if (trimmed === '/agents' || trimmed === '/monitor') { this.app.showAgentTree(trimmed === '/monitor'); return; }
+    if (trimmed === '/export') { this.app.showExport(); return; }
+    if (trimmed === '/tools') { this.app.openFullBuffer(new ToolJournal(this.app)); return; }
+    if (trimmed === '/cache') { this.app.showCache(); return; }
+    if (trimmed === '/layout') { void this.app.restoreLayout(); return; }
+    if (trimmed === '/sessions') { this.app.showLibrary(); return; }
+    if (trimmed === '/previous') { void this.app.sessionLibrary.switchPrevious(); return; }
+    if (trimmed === '/search') { this.app.showAdvancedSearch(); return; }
+    if (trimmed === '/commands') { this.app.showCommands(); return; }
+    if (trimmed === '/leader') { this.app.showLeader(); return; }
+    if (trimmed === '/privacy') { this.app.showPrivacy(); return; }
+    if (trimmed === '/notifications') { this.app.notifications.open(); return; }
+    if (trimmed === '/outbox') { this.app.overlay = new OutboxPanel(this.app); this.app.redraw(); return; }
+    if (!this.sessionId) return;
+    if (trimmed && !trimmed.startsWith('/')) {
+      const policy = privacySettings();
+      if (!policy?.incognito && policy?.promptHistory !== false) {
+        rememberPrompt(trimmed, this.app.drafts?.workspace(this.sessionId));
+        this.input.history = [...this.input.history.filter(x => x !== trimmed), trimmed].slice(-50);
+      } else this.input.history = [];
+    }
     if (trimmed === "/reload") { this.app.softReload(); return; }
     if (trimmed === "/rewind") { this.app.showRewindPicker(); return; }
-    if (trimmed.startsWith("/btw")) { void this.app.sideQuestion(trimmed.slice(4).trim()); return; }
+    if (/^\/btw(?:\s|$)/.test(trimmed)) { void this.app.sideQuestion(trimmed.slice(4).trim()); return; }
     if (trimmed === "/restart") { this.app.restartApp(); return; }
     if (trimmed === "/model") { this.app.overlay = buildModelPicker(this.app); this.app.redraw(); return; }
     if (trimmed === "/theme") { this.app.showThemePicker(); return; }
     if (trimmed === "/permission") { this.app.showPermissionPicker(); return; }
     if (trimmed === "/goal") { this.app.showGoal(); return; }
-    if (!trimmed && this.clipboardImages.length === 0) return;
-    void this.#submit(trimmed);
+    if (this.attachments.some(item => item.pending)) { this.app.toast('附件上传中'); return; }
+    if (this.attachments.some(item => item.binary)) { this.app.toast('附件上传失败，请先移除或重试'); return; }
+    if (!trimmed && !this.clipboardImages.length && !this.attachments.some(a => a.receiptId)) return;
+    const images = this.clipboardImages.splice(0);
+    const attachments = this.attachments.splice(0);
+    const task = this.outbox.submit({ sessionId: this.sessionId, text: trimmed,
+      mode: this.running ? busyEnter() : 'queue', images, attachments });
+    this.inputChanged();
+    return task;
   }
 
-  /** The send body. Everything that reads a file goes through the HOST: the
-   *  session workspace lives on the Host, so a local read would attach whatever
-   *  this terminal happens to have at the same path. */
-  async #submit(trimmed) {
-    const files = this.app?.files ?? null;
-    const hosted = files?.usable === true;
-    const atRoot = this.app.sessions?.find((s) => s.sessionId === this.sessionId)?.cwd ?? process.cwd();
-    // Image @-mentions: the Host owns the bytes.
-    const hostImages = new Map();
-    for (const m of trimmed.matchAll(/@([^\s@]+)/g)) {
-      const ref = m[1];
-      if (!IMAGE_EXT.test(ref) || hostImages.has(ref)) continue;
-      const full = ref.startsWith("~") ? join(homedir(), ref.slice(1)) : join(atRoot, ref);
-      const bytes = hosted ? await files.readAll(full) : { ok: false };
-      if (bytes.ok) hostImages.set(ref, { full, data: bytes.value.data.toString("base64") });
-      else if (!hosted) {
-        try { hostImages.set(ref, { full, data: readFileSync(full, "base64") }); } catch { /* reported below */ }
-      }
-    }
-    const { parts, images, errors } = buildPromptParts(trimmed, {
-      readFile: (p) => {
-        const hit = hostImages.get(p) ?? hostImages.get(basename(p));
-        if (hit) return hit.data;
-        if (hosted) return null; // the Host has no such image — never a local look-alike
-        try { return readFileSync(p, "base64"); } catch { return null; }
-      },
-    });
-    for (const e of errors) this.app.toast(`图片读取失败: ${e}`);
-    // @-mentioned non-image files/directories attach as bounded text blocks
-    // (Claude-Code parity; the token stays in the prompt as a reference).
-    for (const m of trimmed.matchAll(/@([^\s@]+)/g)) {
-      const ref = m[1];
-      if (IMAGE_EXT.test(ref)) continue;
-      const full = ref.startsWith("~") ? join(homedir(), ref.slice(1)) : join(atRoot, ref);
-      const display = `@${ref}`;
-      const localOnly = !hosted;
-      try {
-        const isDir = hosted ? await files.isDirectory(full) : statSync(full).isDirectory();
-        if (isDir) {
-          const listing = hosted ? await files.list(full) : { ok: false };
-          let names;
-          if (listing.ok) names = listing.value.map((row) => row.name);
-          else if (localOnly) names = readdirSync(full).map((name) => name);
-          else continue; // the Host does not list this directory: attach nothing
-          parts.push({ type: "text", text: `\n<${display} 目录内容>\n${names.slice(0, 200).join("\n")}`.slice(0, 8192) });
-          continue;
-        }
-        const page = hosted ? await files.readText(full, { offset: 1, limit: 800 }) : { ok: false };
-        if (page.ok) {
-          parts.push({ type: "text", text: `\n<${display} 文件内容>\n${page.value.text}`.slice(0, 8192) });
-        } else if (localOnly) {
-          const buf = readFileSync(full, "utf8");
-          parts.push({ type: "text", text: `\n<${display} 文件内容>\n${buf}`.slice(0, 8192) });
-        }
-        // Host-authoritative miss: the mention stays a plain token.
-      } catch (e) { this.app.toast(`@${ref} 读取失败: ${e.message}`); }
-    }
-    const clipParts = this.clipboardImages.map(({ mediaType, data, name }) => ({ type: "image", mediaType, data, name }));
-    // Host-uploaded attachments ride the prompt as receipt references.
-    const fileParts = this.attachments.filter((a) => typeof a.receiptId === "string" && a.receiptId !== "").map((a) => ({ type: "file", receiptId: a.receiptId }));
-    const clipboardCount = clipParts.length;
-    parts.push(...clipParts, ...fileParts);
-    this.app.log(`[chat] prompt → ${this.sessionId.slice(0, 8)}: ${truncate(trimmed, 60)}${images.length + clipboardCount ? ` (+${images.length + clipboardCount} 图)` : ""}${fileParts.length ? ` (+${fileParts.length} 附件)` : ""}`);
-    this.app.api.call("session.prompt", {
-      sessionId: this.sessionId,
-      mode: this.running ? busyEnter() : "queue",
-      content: parts.filter((p) => p.type === "image" || p.type === "file" || (p.text ?? "").trim() !== ""),
-      clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    }).then((res) => {
-      this.clipboardImages = [];
-      this.attachments = [];
-      if (res.command?.text) this.app.toast(res.command.text);
-    }).catch((e) => this.app.toast(`发送失败: ${e.message}`));
-  }
-
-  /** File-based click diagnostics (DSH_TUI_DEBUG_CLICK=1): stderr lines are
-   *  painted over by the next frame, so the trace goes to a log file. */
+  /** File-based click diagnostics (DSH_TUI_DEBUG_CLICK=1). Log geometry and
+   *  numeric indices only, never transcript text or arbitrary hit metadata. */
   #clickLog(msg) {
     try {
+      if (privacySettings().incognito || process.env.DSH_TUI_DEBUG_CLICK !== '1') return;
       const dir = process.env.DSH_HOME ?? join(process.env.HOME ?? ".", ".dsh");
       mkdirSync(dir, { recursive: true });
-      appendFileSync(join(dir, "tui-click-debug.log"), `${new Date().toISOString()} ${msg}\n`);
+      appendFileSync(join(dir, "tui-click-debug.log"), `${new Date().toISOString()} ${msg}\n`, {mode:0o600});
     } catch {}
   }
 
@@ -2123,7 +1266,7 @@ export class ChatView extends Widget {
     }
     let collapsing = false;
     if (process.env.DSH_TUI_DEBUG_CLICK) {
-      this.#clickLog(`toggle mark=${JSON.stringify(info)} kind=${node.kind} blockIdx=${info.blockIdx} preHeaderRow=${preHeaderRow} topKey=${topKey} topOffset=${topOffset}`);
+      this.#clickLog(`toggle nodeIdx=${info.nodeIdx} blockIdx=${info.blockIdx} preHeaderRow=${preHeaderRow} topOffset=${topOffset}`);
     }
     const reanchor = () => {
       // Fixed-height folds keep the buffer size UNCHANGED (the collapsed
@@ -2201,8 +1344,7 @@ export class ChatView extends Widget {
         this.#rebuild();
         reanchor(); nudge();
         if (process.env.DSH_TUI_DEBUG_CLICK) {
-          const t = this.lines[this.view.scrollY]?.map((g) => g.t).join("") ?? "";
-          this.#clickLog(`after scrollY=${this.view.scrollY} topKey="${topKey}" topText="${t.slice(0, 40)}"`);
+          this.#clickLog(`after scrollY=${this.view.scrollY}`);
         }
         return true;
       }
@@ -2235,6 +1377,7 @@ export class ChatView extends Widget {
     // created a permanent visual ceiling around the newest 150 nodes.
     const skipCount = 0;
     const nodes = this.nodes;
+    const theme = themeName(), prefix = userPrefix();
     lines.push([{ t: truncate(this.title || this.sessionId?.slice(0, 8) || "", w - 2), fg: K.DIM }]);
     mark(-1);
     if (this.hasMore) { lines.push([{ t: "▲ 更早的记录", fg: K.FAINT }]); mark(-1); }
@@ -2261,7 +1404,7 @@ export class ChatView extends Widget {
         forEachDispatch(node, (c) => { if (this.expanded.has(`disp:${c.callId}`)) ids.push(c.callId); });
         return ids.sort().join(",");
       })();
-      const ckey = `${realIdx}|${w}|${expKey}|${blockKeys}|${dispKey}|${this.thinkMode}|${this.bashMode}|${node.streaming ? "s" : "f"}|${themeName()}|${node.step ?? "-"}|${userPrefix()}|${node.turnMs ?? "-"}`;
+      const ckey = `${realIdx}|${w}|${expKey}|${blockKeys}|${dispKey}|${this.thinkMode}|${this.bashMode}|${node.streaming ? "s" : "f"}|${theme}|${node.step ?? "-"}|${prefix}|${node.turnMs ?? "-"}`;
       // Streaming nodes re-render every frame: their text grows without any
       // change to the cache key, so caching them freezes the live think/tool/text.
       // The LAST node re-renders too while a turn runs — its ticking 🕐 timer
@@ -2272,7 +1415,7 @@ export class ChatView extends Widget {
           this.cardRanges.push([lines.length + rs, lines.length + re, bg]);
         }
         for (const ln of hit.lines) lines.push(ln);
-        for (const mk of hit.marks) lineMap.push({ ...mk });
+        for (const mk of hit.marks) lineMap.push(mk);
         continue;
       }
       const cacheStart = lines.length;
@@ -2338,7 +1481,6 @@ export class ChatView extends Widget {
           beginCard("USERBG");
           // First line carries the customizable "name > " marker and the
           // message text starts on that same line (no blank first row).
-          const prefix = userPrefix();
           const pw = strWidth(prefix);
           // The user's own submitted text keeps its line breaks verbatim
           // (what they typed is what they see); only the width wraps.
@@ -2647,8 +1789,10 @@ export class ChatView extends Widget {
         marks: lineMap.slice(markStart),
         cards: nodeCards,
       });
-      if (this.cache.size > 400) {
-        for (const k of this.cache.keys()) { this.cache.delete(k); if (this.cache.size <= 300) break; }
+      // Avoid a sequential scan evicting every single hit once the 401st
+      // node is loaded. Keep one layout per loaded node plus a small margin.
+      if (this.cache.size > Math.max(400, nodes.length + 100)) {
+        for (const k of this.cache.keys()) { this.cache.delete(k); if (this.cache.size <= Math.max(300,nodes.length)) break; }
       }
     }
     const q = this.app.searchQuery;
@@ -2670,6 +1814,7 @@ export class ChatView extends Widget {
         });
       });
     }
+    this.renderedNodes = this.nodes;
     this.lines = lines;
     this.lineMap = lineMap;
     this.#rebuildBlockItems(oldIdentity);
@@ -2857,6 +2002,16 @@ export class ChatView extends Widget {
     if (!item?.foldable) return false;
     return this.#toggleAt({ nodeIdx: item.nodeIdx, blockIdx: item.blockIdx });
   }
+  foldAll(open) {
+    this.thinkMode = this.bashMode = open ? 'expanded' : 'collapsed';
+    this.expanded.clear(); this.collapsedBlocks.clear();
+    for (const item of this.blockItems) {
+      if (!item.foldable) continue;
+      const key = item.blockIdx == null ? item.nodeIdx : `${item.nodeIdx}:${item.blockIdx}`;
+      (open ? this.expanded : this.collapsedBlocks).add(key);
+    }
+    this.queueRebuild(); this.app.redraw();
+  }
 
   /** Absolute file paths mentioned in tool args/results (deduped, capped). */
   #pathCandidatesIn(...texts) {
@@ -2883,7 +2038,7 @@ export class ChatView extends Widget {
     for (const p of candidates) {
       if (out.length >= 3) break;
       if (files?.peekStat(p)) { out.push(p); continue; }
-      if (files?.usable !== true && existsSync(p)) out.push(p);
+      if (files?.usable !== true && this.app.localHost !== false && !this.app.api?.modern && existsSync(p)) out.push(p);
     }
     return out;
   }
@@ -2896,8 +2051,7 @@ export class ChatView extends Widget {
     for (const p of candidates) {
       if (shown.has(p)) continue;
       const host = await files.stat(p);
-      const visible = host.ok ? host.value !== null : existsSync(p);
-      if (!visible) continue;
+      if (!host.ok || !host.value) continue;
       shown.add(p);
       if (this.app.menu !== menu) return;   // the user closed or replaced it
       menu.items.push({ label: `文件预览: ${basename(p)}`, action: () => this.app.openWorkspaceFile(p) });
@@ -2933,7 +2087,7 @@ export class ChatView extends Widget {
     // fall back to a local OS opener when this terminal really shares that disk.
     const files = this.app?.files;
     const host = files?.usable ? await files.stat(path) : { ok: false };
-    const onLocalDisk = files?.usable !== true && existsSync(path);
+    const onLocalDisk = files?.usable !== true && this.app.localHost !== false && !this.app.api?.modern && existsSync(path);
     if (!host.ok && !onLocalDisk) { toast(`完整输出路径: ${path}`); return; }
     const cmd = process.platform === "win32" ? ["cmd", ["/c", "start", "", path]] : process.platform === "darwin" ? ["open", [path]] : ["xdg-open", [path]];
     const run = spawnSync(cmd[0], cmd[1], { detached: true, stdio: "ignore" });
@@ -2951,7 +2105,7 @@ export class ChatView extends Widget {
     const host = files?.usable ? await files.readText(path, { offset: 1, limit: MAX_LINES + 1 }) : { ok: false };
     if (host.ok) {
       text = host.value?.text ?? "";
-    } else if (files?.usable !== true) {
+    } else if (files?.usable !== true && this.app.localHost !== false && !this.app.api?.modern) {
       // Legacy host: keep the old local read (same machine deployments).
       try { text = readFileSync(path, "utf8"); } catch (error) { this.app.toast(`读取完整输出失败: ${error.message}`); return; }
     } else if (host.missing) {
@@ -3022,7 +2176,7 @@ export class ChatView extends Widget {
       entries.push({ label: "复制完整输出路径", action: () => this.app.copyText(spill) });
       // The entry itself lives on the HOST: only the Host can say it exists.
       const files = this.app?.files;
-      spillShown = Boolean(files?.peekStat(spill)) || (files?.usable !== true && existsSync(spill));
+      spillShown = Boolean(files?.peekStat(spill)) || (files?.usable !== true && this.app.localHost !== false && !this.app.api?.modern && existsSync(spill));
       if (spillShown) entries.push({ label: "TUI 内预览完整输出", action: () => void this.#openSpillPreview(spill) });
     }
     this.app.openMenu(entries, { x: this.view.x + 2, y: this.view.y + Math.max(0, item.headerLine - this.view.scrollY) });
@@ -3040,7 +2194,7 @@ export class ChatView extends Widget {
     const x = this.view.x;
     const cx = x + Math.max(0, Math.floor((this.view.w - 40) / 2));
     const h = this.view.h, top = this.view.y + 1;
-    const put = (t, fg, bold, yy) => { if (yy < top + h) screen.text(cx, yy, t, { fg, attrs: bold ? 1 : 0 }); };
+    this.welcomeActions = [];
     // 40x19 half-block logo, per mode: preset (bundled), custom (JSON file)
     // or none (title only). Centered on the 40-col block.
     this.welcomeVersionRows = [];
@@ -3056,7 +2210,11 @@ export class ChatView extends Widget {
     // its clickable version/update row on the right; the diagonal shimmer
     // sweeps across every ~4s. Falls back to spaced text on short/narrow views.
     const brandY = top + (logoDrawn ? logoH + 1 : 0);
-    const useWordmarks = h >= (logoH > 0 ? logoH + 13 : 32) && this.view.w >= 62;
+    const dsh = this.app.dshVersion && this.app.dshVersion !== 'unknown'
+      ? `${this.app.dshSource ?? 'Host'} v${this.app.dshVersion}` : '版本未知';
+    const tui = TUI_VERSION === 'unknown' ? '版本未知' : `v${TUI_VERSION}`;
+    const useWordmarks = h >= (logoH > 0 ? logoH + 13 : 32)
+      && this.view.w >= Math.max(47 + strWidth(dsh), 58 + strWidth(tui)) + 3;
     if (useWordmarks) {
       // The band must run PAST the right edge: the final I of DSH NEOTUI sits
       // at x0+57 (plus the ~0.6/row diagonal offset), so phase 1 lands ~x0+72.
@@ -3065,34 +2223,54 @@ export class ChatView extends Widget {
         : null;
       const glow = lerpColor(T.HEADING, 0xffffff, 0.18);
       const w1Y = brandY;
-      drawHalfBlockWordmark(screen, x + Math.max(0, Math.floor((this.view.w - 47) / 2)), w1Y, "DEEPSEEK", glow, bandX, T.BG);
-      this.#putVersionRight(screen, w1Y + 1, "dsh", this.app.dshVersion ?? "unknown", T.HEADING, true);
+      const wordX = (width, label) => x + Math.max(0, Math.min(Math.floor((this.view.w - width) / 2), this.view.w - width - strWidth(label) - 3));
+      drawHalfBlockWordmark(screen, wordX(47, dsh), w1Y, "DEEPSEEK", glow, bandX, T.BG);
+      this.#putVersionRight(screen, w1Y + 1, "dsh", dsh, T.HEADING, true);
       const w2Y = w1Y + 4;
       const glide = T.FAINT; // dark enough for the white glint to pop
-      drawHalfBlockWordmark(screen, x + Math.max(0, Math.floor((this.view.w - 58) / 2)), w2Y, "DSH NEOTUI", glide, bandX, T.BG);
-      this.#putVersionRight(screen, w2Y + 1, "tui", TUI_VERSION, T.FAINT, false);
+      drawHalfBlockWordmark(screen, wordX(58, tui), w2Y, "DSH NEOTUI", glide, bandX, T.BG);
+      this.#putVersionRight(screen, w2Y + 1, "tui", tui, T.FAINT, false);
       // Update/check notices live at the bottom (only when not latest).
       this.#putUpdateHints(screen, top, h);
     } else {
       const versionLine = (name, version, key, fg, bold, yy) => {
         const spaced = [...name].join(" ");
-        const text = `${spaced}  ${version === "unknown" ? "版本未知" : `v${version}`}`;
+        const text = strWidth(spaced) + 2 + strWidth(version) <= this.view.w ? `${spaced}  ${version}`
+          : strWidth(name) + 2 + strWidth(version) <= this.view.w ? `${name}  ${version}` : truncate(version, this.view.w);
         const tx = x + Math.max(0, Math.floor((this.view.w - strWidth(text)) / 2));
         if (yy < top + h) screen.text(tx, yy, text, { fg, attrs: bold ? 1 : 0 });
         this.welcomeVersionRows[yy] = { key, x1: tx, x2: tx + strWidth(text) - 1 };
       };
-      versionLine("DEEPSEEK HARNESS", this.app.dshVersion ?? "unknown", "dsh", T.HEADING, true, brandY);
-      versionLine("DSH NEOTUI", TUI_VERSION, "tui", T.FAINT, false, brandY + 1);
+      versionLine("DEEPSEEK HARNESS", dsh, "dsh", T.HEADING, true, brandY);
+      versionLine("DSH NEOTUI", tui, "tui", T.FAINT, false, brandY + 1);
       this.#putUpdateHints(screen, top, h);
     }
-    // Bottom hint: current preset + F9 opens the (custom-mode friendly) picker.
-    if (this.app.currentSession != null) {
-      const currentPreset = this.app.sessions.find((s) => s.sessionId === this.app.currentSession)?.agentPreset;
-      const hint = `模式: ${modeName(currentPreset ?? "standard")} · F9 打开模式选择（支持自定义） · Ctrl+R 欢迎页 logo`;
-      this.welcomeModeRow = top + h - 2;
-      const hx = x + Math.max(0, Math.floor((this.view.w - strWidth(hint)) / 2));
-      screen.text(hx, this.welcomeModeRow, hint, { fg: T.WARN, attrs: 1 });
-    }
+    if (this.app.currentSession == null || h < 4) return;
+    const preset = this.app.sessions.find(s => s.sessionId === this.app.currentSession)?.agentPreset;
+    const kb = keyBindings();
+    const normal = this.app.focused === this;
+    const leader = loadTuiConfig().leaderKey;
+    const help = ['Shift+/', 'Shift+?'].includes(kb.help.key) ? '?' : kb.help.key;
+    // Keep each shortcut with its label. Click targets follow the actual cells.
+    const row = (y, parts, fg) => {
+      while (parts.length > 1 && strWidth(parts.map(([t]) => t).join(' · ')) > this.view.w) parts.pop();
+      const text = truncate(parts.map(([t]) => t).join(' · '), this.view.w);
+      let left = x + Math.max(0, Math.floor((this.view.w - strWidth(text)) / 2));
+      screen.text(left, y, text, { fg, attrs: fg === T.WARN ? 1 : 0 });
+      for (const [label, action] of parts) {
+        const right = Math.min(x + this.view.w, left + strWidth(label));
+        if (action) this.welcomeActions.push({ y, left, right, action });
+        left = right + 3;
+      }
+    };
+    const actions = [[`模式: ${preset ? modeName(preset) : '未指定'}`, 'mode']];
+    if (normal) actions.push([`${kb.modePicker.key} 切换`, 'mode'], [`${kb.logoPicker.key} Logo`, 'logo']);
+    row(top + h - 2, actions, T.WARN);
+    if (h < 6) return;
+    const guide = this.app.focused === this.input ? ['Enter 发送', 'Ctrl+J 换行', this.input.cmdOpen ? 'Esc 关闭候选' : 'Esc 返回正文']
+      : this.app.focused === this.app.sidebar ? ['Tab 切换窗口', 'Enter 打开会话', `${help} 帮助`]
+      : [`${kb.insert.key} 输入`, `${!leader || leader === ' ' ? 'Space' : leader} 导航`, ': 命令', `${help} 帮助`];
+    row(top + h - 1, guide.map(t => [t]), T.DIM);
   }
 
   /** The welcome mascot for the current logo mode/style. Pixel style renders
@@ -3203,7 +2381,7 @@ export class ChatView extends Widget {
    *  (or a failed/ongoing check) — "已是最新" stays quiet. Clickable. */
   #putUpdateHints(screen, top, h) {
     this.welcomeUpdateRows = [];
-    const names = { dsh: "DeepSeek Harness", tui: "dsh-neotui" };
+    const names = { dsh: this.app.dshLabel, tui: "dsh-neotui" };
     const parts = [];
     for (const key of ["dsh", "tui"]) {
       const check = this.app.versionChecks?.[key];
@@ -3227,8 +2405,7 @@ export class ChatView extends Widget {
 
   /** Right-aligned version row for the wordmark brand lines (clickable check;
    *  update notices themselves live at the bottom of the welcome). */
-  #putVersionRight(screen, y, key, version, fg, bold) {
-    const text = version === "unknown" ? "版本未知" : `v${version}`;
+  #putVersionRight(screen, y, key, text, fg, bold) {
     const tx = this.view.x + Math.max(0, this.view.w - strWidth(text) - 2);
     if (y < this.view.y + this.view.h) screen.text(tx, y, text, { fg, attrs: bold ? 1 : 0 });
     this.welcomeVersionRows[y] = { key, x1: tx, x2: tx + strWidth(text) - 1 };
@@ -3237,11 +2414,21 @@ export class ChatView extends Widget {
   render(screen) {
     // Blank session: show the welcome + mode prompt instead of empty chat.
     const isBlank = this.app.sessions.find((s) => s.sessionId === this.sessionId)?.blank ?? false;
+    if (!this.input.value) {
+      const kb = keyBindings();
+      const editing = this.app.focused === this.input;
+      this.input.placeholder = !editing ? `按 ${kb.insert.key} 或点击这里输入消息`
+        : isBlank && !this.nodes.length ? `输入消息…  ${kb.expandInput.key} 展开 · ↑/↓ 历史 · Tab 补全`
+        : `输入消息…  Enter 发送 · Ctrl+J 换行 · ${kb.expandInput.key} 展开 · ↑/↓ 历史 · Tab 补全`;
+    }
     if (this.nodes.length === 0 && isBlank) {
       this.#renderWelcome(screen);
+      this.#renderAttachments(screen);
       this.input.render(screen);
+      this.#renderCmdBar(screen);
       return;
     }
+    this.welcomeActions = this.welcomeVersionRows = this.welcomeUpdateRows = null;
     // per-block card backgrounds (pi-style): fill each block's rows with its bg
     if (this.cardRanges.length) {
       const y0 = this.view.y;
@@ -3313,7 +2500,7 @@ export class ChatView extends Widget {
 
   #renderAttachments(screen) {
     if (!this.attachments.length) return;
-    const text = this.attachments.map((a) => `${a.mediaType?.startsWith("image/") ? "󰋩" : "󰈔"} ${a.name}`).join("  ·  ");
+    const text = this.attachments.map(a => `${a.pending ? `↑${a.percent ?? '…'}%` : a.binary ? '不可发送' : a.mediaType ? '󰋩' : '󰈔'} ${a.name}`).join('  ·  ');
     const y = Math.max(this.view.y, this.input.y - 1);
     screen.fillRect(this.x, y, this.x + this.w - 1, y, " ", { bg: T.BG2 });
     screen.text(this.x + 1, y, truncate(text, Math.max(1, this.w - 25)), { fg: T.PURPLE, bg: T.BG2, bold: true });
@@ -3324,6 +2511,7 @@ export class ChatView extends Widget {
    *  also shows file-path completion candidates. */
   #renderCmdBar(screen) {
     const inp = this.input;
+    this.commandMenu = null;
     if (!inp.cmdOpen && inp.fileCands.length === 0 && inp.atCands.length === 0) return;
     if (inp.cmdOpen && inp.cmds.length > 0) { this.#renderCmdBarCommands(screen); return; }
     // file completion hint line
@@ -3340,17 +2528,23 @@ export class ChatView extends Widget {
   #renderCmdBarCommands(screen) {
     const inp = this.input;
     if (!inp.cmdOpen || inp.cmds.length === 0) return;
-    const n = Math.min(inp.cmds.length, 6);
-    const w = Math.min(this.view.w, 44);
-    const y0 = Math.max(this.view.y, inp.y - n - 1);
+    const n = Math.min(inp.cmds.length, 6, inp.y - this.view.y - 1);
+    const w = Math.min(this.view.w, 58);
+    if (n < 1 || w < 5) return;
+    const y0 = inp.y - n - 1;
+    const first = Math.max(0, inp.cmdIdx - n + 1);
+    this.commandMenu = { first, y0, w, n, cmds: inp.cmds };
     screen.fillRect(this.x, y0, this.x + w - 1, y0 + n - 1, " ", { bg: T.BG2 });
     for (let i = 0; i < n; i++) {
-      const c = inp.cmds[i];
-      const sel = i === inp.cmdIdx;
-      screen.text(this.x + 1, y0 + i, `${sel ? "▸" : " "} ${c.name}`, { fg: sel ? T.SELFG : T.TXT, bg: sel ? T.MENUSEL : T.BG2, attrs: sel ? 1 : 0 });
+      const c = inp.cmds[first + i];
+      const sel = first + i === inp.cmdIdx;
+      const bg = sel ? T.MENUSEL : T.BG2;
+      if (sel) screen.fillRect(this.x, y0 + i, this.x + w - 1, y0 + i, ' ', { bg });
+      screen.text(this.x + 1, y0 + i, truncate(`${sel ? "▸" : " "} ${c.name}`, w - 2), { fg: sel ? T.SELFG : T.TXT, bg, attrs: sel ? 1 : 0 });
       // Host commands carry an input hint (web ghost-hint parity): shown in the
       // bar so the argument shape is visible before Tab completes the name.
-      screen.text(this.x + 2 + strWidth(c.name) + 2, y0 + i, truncate(`${c.hint ? c.hint + " · " : ""}${c.desc ?? ""}`, w - strWidth(c.name) - 6), { fg: c.hint ? T.ACCENT : T.FAINT, bg: sel ? T.MENUSEL : T.BG2 });
+      const col = strWidth(c.name) + 4;
+      if (col < w - 1) screen.text(this.x + col, y0 + i, truncate(`${c.hint ? c.hint + " · " : ""}${c.desc ?? ""}`, w - col - 1), { fg: sel ? T.SELFG : c.hint ? T.ACCENT : T.DIM, bg });
     }
   }
 
@@ -3415,6 +2609,17 @@ export class ChatView extends Widget {
   }
 
   onMouse(ev) {
+    const menu = this.commandMenu;
+    if (menu && this.input.cmdOpen && menu.cmds === this.input.cmds && ev.x >= this.x && ev.x < this.x + menu.w && ev.y >= menu.y0 && ev.y < menu.y0 + menu.n) {
+      // Match Tab: complete the command, never submit from a pointer event.
+      if (ev.kind === 'press' && ev.button === 0) {
+        this.input.cmdIdx = menu.first + ev.y - menu.y0;
+        this.input.onKey({ type: 'key', name: 'tab' });
+      } else if (ev.kind === 'wheel-up' || ev.kind === 'wheel-down') {
+        this.input.onKey({ type: 'key', name: ev.kind === 'wheel-up' ? 'up' : 'down' });
+      }
+      return true;
+    }
     if (this.input.inside(ev.x, ev.y)) {
       // INSERT mode is keyboard-only; only position the cursor if already there.
       if (this.app.focused === this.input) return this.input.onMouse(ev);
@@ -3430,7 +2635,12 @@ export class ChatView extends Widget {
         if (versionHit && ev.x >= versionHit.x1 && ev.x <= versionHit.x2) { this.app.checkUpdates(versionHit.key, true); return true; }
         const updateHit = this.welcomeUpdateRows?.find((r) => ev.y === this.welcomeUpdateRow && ev.x >= r.x1 && ev.x <= r.x2);
         if (updateHit) { this.app.checkUpdates(updateHit.key, true); return true; }
-        if (ev.y === this.welcomeModeRow && ev.x >= cx && ev.x <= cx + 40) { this.app.showModePicker(); return true; }
+        const hit = this.welcomeActions?.find(r => ev.y === r.y && ev.x >= r.left && ev.x < r.right);
+        if (hit) {
+          if (hit.action === 'logo') this.app.showLogoPicker();
+          else this.app.showModePicker();
+          return true;
+        }
       }
       if (ev.kind === "wheel-up" && this.view.scrollY <= 3 && this.hasMore) { void this.loadOlder(); return true; }
       if (ev.kind === "press" && ev.button === 0) {
@@ -3444,8 +2654,7 @@ export class ChatView extends Widget {
         this.selFocus = null;
         this.pressCtx = this.pressInfo ? this.#anchorCtx(this.pressInfo, this.pressY, ev.x) : null;
         if (process.env.DSH_TUI_DEBUG_CLICK) {
-          const t = this.lines[this.pressY]?.map((g) => g.t).join("") ?? "";
-          this.#clickLog(`press screenY=${ev.y} screenX=${ev.x} lineIdx=${this.pressY} mark=${JSON.stringify(this.pressInfo)} text="${t.slice(0, 40)}" scrollY=${this.view.scrollY} viewY=${this.view.y} viewH=${this.view.h} assumedH=${this.app.screen?.h} assumedW=${this.app.screen?.w} ttyRows=${process.stdout.rows} ttyCols=${process.stdout.columns} inputY=${this.input.y} inputH=${this.input.h} todoH=${this.todoHeight()} footerH=${this.app.footerHeight?.() ?? "?"}`);
+          this.#clickLog(`press screenY=${ev.y} screenX=${ev.x} lineIdx=${this.pressY} scrollY=${this.view.scrollY} viewY=${this.view.y} viewH=${this.view.h} assumedH=${this.app.screen?.h} assumedW=${this.app.screen?.w} ttyRows=${process.stdout.rows} ttyCols=${process.stdout.columns} inputY=${this.input.y} inputH=${this.input.h} todoH=${this.todoHeight()} footerH=${this.app.footerHeight?.() ?? "?"}`);
         }
         return true;
       }
@@ -3551,6 +2760,9 @@ export class ChatView extends Widget {
     }
     if (ev.type !== "key") return false;
     if (this.app.focused === this.input) return false;
+    if (ev.ctrl && ev.name === 'char' && ['u','d'].includes(ev.key)) {
+      this.view.scroll(Math.max(1,Math.floor(this.view.h/2))*(ev.key === 'u'?-1:1)); this.app.redraw(); return true;
+    }
     if (ev.ctrl && (ev.name === "up" || ev.name === "down")) { this.view.scroll(ev.name === "up" ? -3 : 3); this.app.redraw(); return true; }
     if (ev.name === "up" || ev.name === "down") return this.#moveBlock(ev.name === "up" ? -1 : 1);
     if (ev.name === "pgup") { if (this.view.scrollY <= this.view.h) { void this.loadOlder(); return true; } return this.view.scroll(-this.view.h); }
@@ -3651,10 +2863,67 @@ function toolSummary(b) {
 }
 
 function fmtTokens(n) {
-  if (n == null || isNaN(n)) return "0";
+  if (n == null || isNaN(n)) return "—";
   if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
   if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
   return String(Math.round(n));
+}
+
+// StatusBar renders the right side from the end. Keep whole metrics instead
+// of half a number, and leave room for the hit rate even on a narrow split.
+function usageStatus(app, width) {
+  const { contextPressure: ctx, sessionStats: stats } = app.projections;
+  const usage = app.projections.tokenUsage ?? app.tokenUsage;
+  const left = [], right = [];
+  let available = width - 2;
+  const add = (side, t, fg = T.DIM, bold = false) => {
+    const size = strWidth(t);
+    if (size > available) return false;
+    available -= size;
+    side.push({ t, fg, bg: T.STATUSBG, bold });
+    return true;
+  };
+  const hit = [], chat = app.chat;
+  const below = chat.lines.length - 1 - (chat.view.scrollY + chat.view.h);
+  const notice = !chat.view.follow && below > 0 ? ` ↓${below} 条新内容 · G 跟随 ` : '';
+  const reserveNotice = () => {
+    if (!notice) return;
+    const t = strWidth(notice) <= available ? notice : ` ↓${below} · G `;
+    if (add(left, t, T.SELFG, true)) left.at(-1).bg = T.ACCENT;
+  };
+  if (usage) {
+    const { hit: ratio, input, output, total, read, write } = projectedCacheStats(usage);
+    if (add(hit, ` 命中${ratio == null ? '—' : Math.round(100 * ratio) + '%'} `, T.ACCENT, true)) hit[0].action = 'cache';
+    reserveNotice();
+    const reserve = ctx?.contextWindow ? 11 : 0;
+    available -= reserve;
+    add(right, ` 共 ${fmtTokens(total)} `, T.BOLD, true);
+    const counts = [];
+    add(counts, ` 缓存读 ${fmtTokens(read)} `, T.ACCENT);
+    add(counts, ` 缓存写 ${fmtTokens(write)} `);
+    const io = [];
+    add(io, ` 入 ${fmtTokens(input)} `);
+    add(io, ` 出 ${fmtTokens(output)} `, T.OK);
+    right.unshift(...io, ...counts);
+    available += reserve;
+  } else reserveNotice();
+  if (ctx?.contextWindow) {
+    const ratio = ctx.pressureTokens / ctx.contextWindow;
+    const pct = Math.round(100 * ratio), color = pct > 90 ? T.ERR : pct > 60 ? T.WARN : T.OK;
+    const brief = ` ctx ${pct}% `;
+    const detail = brief + `${fmtTokens(ctx.pressureTokens)}/${fmtTokens(ctx.contextWindow)} `;
+    if (available >= strWidth(detail) + 22) add(left, ` ${bars(Array(10).fill(ratio), 10)} `, color);
+    if (!add(left, detail, color)) add(left, brief, color);
+  }
+  const clock = [];
+  add(clock, ` ${fmtClock(Date.now())} `);
+  if (stats?.steps) add(right, ` ⚙${stats.steps}步 `, T.FAINT);
+  if (stats?.turns) add(right, ` ${stats.turns}回合 `, T.FAINT);
+  if (stats?.ttftMs && stats.ttftSteps) add(right, ` 首响${Math.round(stats.ttftMs / stats.ttftSteps)}ms `, T.FAINT);
+  if (stats?.decodeMs && stats.decodeTokens) add(right, ` 解码${Math.round(1000 * stats.decodeTokens / stats.decodeMs)}tok/s `, T.FAINT);
+  const cwd = app.currentSession ? app.sessions.find(s => s.sessionId === app.currentSession)?.cwd : process.cwd();
+  if (cwd && available > 4) add(left, ` ${truncate(cwd, available - 2)} `, T.FAINT);
+  return { left: [...left, ...clock], right: [...right, ...hit] };
 }
 
 function truncateText(s, n) {
@@ -3683,14 +2952,9 @@ export class QuestionPopup extends Popup {
   constructor({ app, frame }) {
     const questions = frame.questions ?? [];
     const planReview = questions.length === 1 && questions[0]?.intent?.kind === "plan-review";
-    const w = Math.max(12, Math.min(planReview ? 96 : 92, app.screen.w - 2));
-    const wrapCount=(value,width)=>wrapDisplayText(value,width).length;
-    const estimated=questions.reduce((n,q)=>n+1+wrapCount(q.question??"",w-4)+(q.detail?wrapCount(q.detail,w-4):0)+(q.options??[]).reduce((m,o)=>m+1+(o.description?wrapCount(o.description,w-10):0),0)+(q.intent?.kind==="plan-review"?0:4),0)+2;
-    const h=Math.max(10,Math.min(app.screen.h-2,estimated));
     super({
-      x: Math.max(0, Math.floor((app.screen.w - w) / 2)), y: Math.max(0, Math.floor((app.screen.h - h) / 2)),
-      w, h, title: planReview ? "✎ 计划审阅" : "❓ 需要你的回答",
-      lines: ["", ...questions.map((q) => q.question ?? q.id)],
+      title: planReview ? "✎ 计划审阅" : "❓ 需要你的回答",
+      lines: [],
       buttons: [],
     });
     this.app = app;
@@ -3711,55 +2975,84 @@ export class QuestionPopup extends Popup {
   }
 
   #layout() {
-    const lines = [];
-    for (const q of this.questions) lines.push(["", { t: q.header ?? "", fg: K.ACCENT, bold: true }]);
-    this.qLines = lines;
-    this.lines = lines;
+    const { w, h } = this.app.screen;
+    const q = this.questions[this.questionIdx] ?? {};
+    this.w = Math.min(this.planReview ? 96 : 92, Math.max(1, w - 2));
+    const wrap = (value, inset) => wrapDisplayText(value, Math.max(1, this.w - inset));
+    this.doc = [
+      { text: `▎ ${q.header ?? `问题 ${this.questionIdx + 1}/${this.questions.length}`}`, fg: K.ACCENT, bold: true },
+      ...wrap(q.question, 4).map(text => ({ text, fg: K.TXT })),
+      ...(q.detail ? wrap(q.detail, 4).map(text => ({ text, fg: K.DIM })) : []),
+    ];
+    this.descriptions = (q.options ?? []).map(o => o.description ? wrap(o.description, 10) : []);
+    const actions = this.descriptions.reduce((sum, lines) => sum + 1 + lines.length, this.planReview ? 0 : 5);
+    this.h = Math.min(Math.max(1, h <= 8 ? h : h - 2), Math.max(10, this.doc.length + actions + 3));
+    this.x = Math.floor((w - this.w) / 2);
+    this.y = Math.floor((h - this.h) / 2);
+    this.layoutWidth = w; this.layoutHeight = h;
+    this.optionHitboxes = [];
   }
 
   render(screen) {
+    if (this.layoutWidth !== this.app.screen.w || this.layoutHeight !== this.app.screen.h) this.#layout();
     super.render(screen);
     const q = this.questions[this.questionIdx];
-    if (!q) return;
+    if (!q || this.h < 5 || this.w < 10) return;
     const draft = this.drafts[this.questionIdx];
     const opts = q.options ?? [];
-    const optionDescriptionRows=opts.reduce((n,o)=>n+(o.description?wrapDisplayText(o.description,this.w-10).length:0),0);
-    const actionRows = opts.length + optionDescriptionRows + (this.planReview ? 0 : Math.min(6,Math.max(3,wrapDisplayText(draft.custom||"在此输入…",this.w-10).length))+2);
-    const actionTop = Math.max(this.y + 5, this.y + this.h - 1 - Math.min(actionRows,this.h-6));
-    const doc = [
-      { text: `▎ ${q.header ?? `问题 ${this.questionIdx + 1}/${this.questions.length}`}`, fg: K.ACCENT, bold: true },
-      ...wrapDisplayText(q.question ?? "", this.w - 4).map((text) => ({ text, fg: K.TXT })),
-      ...(q.detail ? wrapDisplayText(q.detail, this.w - 4).map((text) => ({ text, fg: K.DIM })) : []),
-    ];
-
-    const room = Math.max(1, actionTop - (this.y + 1));
+    const rows = [];
+    const add = (index, text, fg, indent = 2) => rows.push({ index, text, fg, indent });
+    const label = (i, text, fg) => add(i, ` ${this.selIdx === i ? '▸' : ' '} ${text}`, fg);
+    for (let i = 0; i < opts.length; i++) {
+      const chosen = draft.selected.includes(opts[i].label);
+      const glyph = q.multiSelect ? (chosen ? '☑' : '☐') : (chosen ? '●' : '○');
+      label(i, `${glyph} ${opts[i].label}`, K.TXT);
+      for (const text of this.descriptions[i]) add(i, text, K.DIM, 7);
+    }
+    if (!this.planReview) {
+      label(opts.length, '✎ 输入自己的回答', K.ACCENT);
+      const chars = Array.from(draft.custom);
+      if (this.customEditing) chars.splice(this.customCursor, 0, '▏');
+      const lines = wrapDisplayText(chars.join('') || '在此输入…', Math.max(1, this.w - 10));
+      const cursor = this.customEditing ? Math.max(0, lines.findIndex(l => l.includes('▏'))) : lines.length - 1;
+      const start = Math.max(0, cursor - Math.min(5, this.h - 5));
+      lines.slice(start, start + 6).forEach((line, i) => add(opts.length, `${i ? '  ' : '> '}${line}`, this.customEditing ? K.TXT : K.FAINT, 4));
+      label(opts.length + 1, '↷ 跳过此问题', K.DIM);
+    }
+    // Reserve space for both the question and the focused answer. A long list
+    // must never paint over the bottom border or keep stale click targets.
+    const capacity = Math.min(rows.length, Math.max(1, this.h - 6));
+    // A selected answer can be taller than its entire list viewport. Make its
+    // full text reachable through the same scrolling area as long questions.
+    const selected = opts[this.selIdx];
+    const extra = selected && (this.descriptions[this.selIdx].length >= capacity || strWidth(selected.label) > this.w - 10);
+    const doc = extra ? this.doc.concat(
+      wrapDisplayText(`${selected.label}\n${selected.description ?? ''}`, Math.max(1, this.w - 4)).map(text => ({ text, fg: K.DIM }))
+    ) : this.doc;
+    const actionTop = this.y + this.h - 1 - capacity;
+    const room = actionTop - this.y - 2;
     const maxScroll = Math.max(0, doc.length - room);
     this.detailScrollY = Math.max(0, Math.min(this.detailScrollY, maxScroll)); this.detailPage = room; this.detailTotal = doc.length;
     let ly = this.y + 1;
-    for (const line of doc.slice(this.detailScrollY, this.detailScrollY + room)) screen.text(this.x + 2, ly++, truncate(line.text, this.w - 4), { fg: line.fg, attrs: line.bold ? 1 : 0 });
-    if(maxScroll>0){screen.text(this.x+this.w-26,this.y,`正文 Ctrl+↑↓ 翻页 ${this.detailScrollY+1}-${Math.min(doc.length,this.detailScrollY+room)}/${doc.length}`,{fg:K.ACCENT,bg:T.BG2});}
-    screen.hline(this.x+1,this.x+this.w-2,actionTop-1,"─",{fg:T.BORDER2,bg:T.BG2});screen.text(this.x+3,actionTop-1," 回答（↑/↓ 选择） ",{fg:K.ACCENT,bg:T.BG2});
-    ly=actionTop;
+    for (const line of doc.slice(this.detailScrollY, this.detailScrollY + room)) screen.text(this.x + 2, ly++, truncate(line.text, this.w - 4), { fg: line.fg, bg: T.BG2, attrs: line.bold ? 1 : 0 });
+    const progress = maxScroll ? ` · PgUp/Dn ${this.detailScrollY + 1}-${Math.min(doc.length, this.detailScrollY + room)}/${doc.length}` : '';
+    screen.hline(this.x + 1, this.x + this.w - 2, actionTop - 1, '─', { fg: T.BORDER2, bg: T.BG2 });
+    screen.text(this.x + 2, actionTop - 1, truncate(` ↑/↓ 选择 ${this.selIdx + 1}/${opts.length + (this.planReview ? 0 : 2)}${progress} `, this.w - 4), { fg: K.ACCENT, bg: T.BG2 });
     this.optionRows = []; this.optionHitboxes = [];
-    for (let i = 0; i < opts.length; i++) {
-      this.optionRows[i] = ly;
-      const chosen = draft.selected.includes(opts[i].label);
-      const cursor = this.selIdx === i;
-      const glyph = q.multiSelect ? (chosen ? "☑" : "☐") : (chosen ? "●" : "○");
-      const optionText=truncate(` ${cursor ? "▸" : " "} ${glyph} ${opts[i].label}`, this.w - 6);
-      const descLines=opts[i].description?wrapDisplayText(opts[i].description,this.w-10):[];
-      this.optionHitboxes[i]={x1:this.x+2,x2:this.x+2+strWidth(optionText)-1,y1:ly,y2:ly+descLines.length};
-      screen.text(this.x + 2, ly++, optionText, { fg: cursor ? T.SELFG : K.TXT, bg: cursor ? T.MENUSEL : -1 });
-      for(const line of descLines)screen.text(this.x+7,ly++,line,{fg:K.FAINT,bg:cursor?T.MENUSEL:-1});
-    }
-    if (!this.planReview) {
-      this.optionRows[opts.length] = ly;
-      const cursor = this.selIdx === opts.length;
-      const customText=truncate(` ${cursor ? "▸" : " "} ✎ 输入自己的回答`, this.w - 6);
-      this.optionHitboxes[opts.length]={x1:this.x+2,x2:this.x+2+strWidth(customText)-1,y1:ly,y2:ly};
-      screen.text(this.x + 2, ly++, customText, { fg: cursor ? T.SELFG : K.ACCENT, bg: cursor ? T.MENUSEL : -1 });
-      {const chars=Array.from(draft.custom),shown=this.customEditing?[...chars.slice(0,this.customCursor),"▏",...chars.slice(this.customCursor)].join(""):draft.custom;const inputLines=wrapDisplayText(shown||"在此输入…",this.w-10).slice(-6);for(let i=0;i<inputLines.length;i++)screen.text(this.x+4,ly++,`${i===0?"> ":"  "}${inputLines[i]}`,{fg:this.customEditing?K.TXT:K.FAINT,bg:this.customEditing?T.BG2:-1});}
-      {this.optionRows[opts.length+1]=ly;const skip=this.selIdx===opts.length+1,skipText=` ${skip?"▸":" "} ↷ 跳过此问题`;this.optionHitboxes[opts.length+1]={x1:this.x+2,x2:this.x+2+strWidth(skipText)-1,y1:ly,y2:ly};screen.text(this.x+2,ly++,skipText,{fg:skip?T.SELFG:K.FAINT,bg:skip?T.MENUSEL:-1});}
+    const active = rows.findIndex(r => r.index === this.selIdx && (!this.customEditing || r.text.includes('▏')));
+    const first = Math.max(0, Math.min(active, rows.length - capacity));
+    ly = actionTop;
+    for (const { index, text, fg, indent } of rows.slice(first, first + capacity)) {
+      const selected = index === this.selIdx, bg = selected ? T.MENUSEL : T.BG2;
+      const shown = truncate(text, this.w - indent - 2);
+      if (selected) screen.fillRect(this.x + 1, ly, this.x + this.w - 2, ly, ' ', { bg });
+      screen.text(this.x + indent, ly, shown, { fg: selected ? T.SELFG : fg, bg });
+      // Deliberately limit submission to the label, not highlighted padding.
+      if (indent === 2) {
+        this.optionRows[index] = ly;
+        this.optionHitboxes[index] = { x1: this.x + 2, x2: this.x + 1 + strWidth(shown), y1: ly, y2: ly };
+      }
+      ly++;
     }
   }
 
@@ -3805,10 +3098,12 @@ export class QuestionPopup extends Popup {
     const choices = count + (this.planReview ? 0 : 2);
     if (ev.type === "text") { if(this.customEditing||this.selIdx===count){this.customEditing=true;draft.selected=[];const chars=Array.from(draft.custom);chars.splice(this.customCursor,0,...Array.from(ev.text));draft.custom=chars.join("");this.customCursor+=Array.from(ev.text).length;draft.skipped=false;return true;} return false; }
     if (ev.type !== "key") return false;
-    if (["pageup", "pagedown", "home", "end"].includes(ev.name)) {
+    if (this.customEditing && ev.name === 'home') { this.customCursor = 0; return true; }
+    if (this.customEditing && ev.name === 'end') { this.customCursor = Array.from(draft.custom).length; return true; }
+    if (["pageup", "pagedown", "pgup", "pgdn", "home", "end"].includes(ev.name)) {
       const total=this.detailTotal??0,max=Math.max(0,total-this.detailPage);
-      if (ev.name === "pageup") this.detailScrollY = Math.max(0, this.detailScrollY - this.detailPage);
-      else if (ev.name === "pagedown") this.detailScrollY = Math.min(max, this.detailScrollY + this.detailPage);
+      if (ev.name === "pageup" || ev.name === 'pgup') this.detailScrollY = Math.max(0, this.detailScrollY - this.detailPage);
+      else if (ev.name === "pagedown" || ev.name === 'pgdn') this.detailScrollY = Math.min(max, this.detailScrollY + this.detailPage);
       else if (ev.name === "home") this.detailScrollY = 0;
       else this.detailScrollY = max;
       this.app.redraw(); return true;
@@ -3817,8 +3112,6 @@ export class QuestionPopup extends Popup {
     if(!this.customEditing&&ev.ctrl&&ev.name==="down"){this.detailScrollY=Math.min(Math.max(0,(this.detailTotal??0)-this.detailPage),this.detailScrollY+this.detailPage);return true;}
     if(this.customEditing&&ev.name==="left"){this.customCursor=Math.max(0,this.customCursor-1);return true;}
     if(this.customEditing&&ev.name==="right"){this.customCursor=Math.min(Array.from(draft.custom).length,this.customCursor+1);return true;}
-    if(this.customEditing&&ev.name==="home"){this.customCursor=0;return true;}
-    if(this.customEditing&&ev.name==="end"){this.customCursor=Array.from(draft.custom).length;return true;}
     if (ev.name === "up") { this.customEditing=false;this.selIdx = wrapIndex(this.selIdx - 1, choices); return true; }
     if (ev.name === "down") { this.customEditing=false;this.selIdx = wrapIndex(this.selIdx + 1, choices); return true; }
     if (ev.name === "char" && ev.key === " " && count && this.selIdx<count) { this.#choose(this.selIdx); return true; }
@@ -3923,10 +3216,12 @@ export class ApprovalPopup extends Popup {
 export class App {
   #workspacePicker = null; // Ctrl+W 工作区选择小 buffer（用于重命名行取选中项）
   #splitDrag = null;       // { node, axis, rect } — dragging a split divider
-  constructor({ screen, term, api, base, log, versionFetcher = latestNpmVersion, launcherAnime = false }) {
+  constructor({ screen, term, api, base, log, localHost, llm, embeddedVersion, versionFetcher = latestNpmVersion, launcherAnime = false }) {
     this.screen = screen;
     this.term = term;
     this.api = api;
+    this.localHost = localHost ?? !api?.base;
+    this.llm = llm;
     this.log = log ?? (() => {});
     // Host-backed file access (list/stat/read/readAll + @-mention candidates and
     // the workspace change feed). Every file the UI shows is read from the HOST
@@ -3944,15 +3239,7 @@ export class App {
     this.logoData = null;       // decoded custom logo: { palette, grid }
     this.logoLoadError = null;
     this.brandShimmer = -1;     // welcome wordmark diagonal sweep phase (-1 = idle)
-    // /btw default transport: spawn the standalone helper (one-shot key read)
-    const helper = fileURLToPath(new URL("side-question.mjs", import.meta.url));
-    this.sideQuestionRunner = (q, ctx, helperPath = helper) => new Promise((resolve) => {
-      try {
-        const res = spawnSync(process.execPath, [helperPath, "--question", q, "--context", ctx], { timeout: 60000, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
-        if (res.status === 0) { try { const data = JSON.parse(res.stdout); resolve({ answer: data.answer, err: null }); return; } catch { resolve({ answer: null, err: "答案解析失败" }); return; } }
-        resolve({ answer: null, err: (res.stderr || "子进程失败").split("\n")[0] });
-      } catch (e) { resolve({ answer: null, err: String(e?.message ?? e) }); }
-    });
+    this.sideQuestionRunner = runSideQuestion;
     this.brandSweep0 = -1;
     this.brandShimmerNext = null;
     this.popup = null;
@@ -3981,7 +3268,8 @@ export class App {
     this.tokenUsage = null;
     this.sessions = [];
     this.currentSession = null;
-    this.dshVersion = installedDshVersion();
+    this.dshVersion = releaseVersion(embeddedVersion) ?? 'unknown';
+    this.dshSource = 'Host';
     this.versionChecks = {
       dsh: { state: "idle", latest: null },
       tui: { state: "idle", latest: null },
@@ -3993,6 +3281,7 @@ export class App {
     this.mode = "chat";        // chat | trajectory (legacy mirror of mainTab)
     this.focusedWindow = "main"; // focused window: list (会话列表) | main (主窗口); Tab/Ctrl+Left+Right switch
     this.winTree = null;         // split window tree (built lazily on the first split)
+    this.windowViews = new WindowViews(this,nodeForEvents);
     this.focusedLeaf = null;     // current leaf node of winTree
     this.lastMainLeaf = null;    // Tab: list ↔ last focused main window
     this.pendingPrefix = null;   // nvim-style pending layer (prefix tables)
@@ -4006,7 +3295,9 @@ export class App {
     this.draggingDivider = false;
     this.inputDrag = false;     // mouse drag-selection inside the input is active
     this.feedbackMap = new Map(); // messageId → {rating, version}
-    this.draftsBySession = new Map(); // sessionId → unsubmitted input draft (web draft-mirror parity)
+    this.drafts = new DraftStore(this);
+    this.sessionLibrary = new SessionLibraryState(this);
+    this.notifications = new NotificationCenter(this);
     this.searchQuery = null;        // active find-in-conversation term (highlight)
     this.searchQueryTarget = null;  // optional { nodeKey, blockIdx } result scope
     this.queueItems = [];
@@ -4046,11 +3337,12 @@ export class App {
     const mainH = Math.max(1, this.screen.h - 1 - footerH);
     this.sidebar.x = 0; this.sidebar.y = 0; this.sidebar.w = this.sidebarWidth; this.sidebar.h = this.screen.h - 1;
     this.searchInput.w = this.sidebarWidth;
-    this.chat.resize(x, 1, w, mainH);
+    const rect = this.#activeRect();
+    this.chat.resize(rect.x, rect.y, rect.w, rect.h);
     // The active main-area pane (trajectory/subagent/tasks) sits in exactly the
     // rect the ChatView occupies; non-active panes keep their last geometry.
     const pane = this.paneWidget();
-    if (pane?.relayout) pane.relayout(x, 1, w, mainH);
+    if (pane?.relayout) pane.relayout(rect.x, rect.y, rect.w, rect.h);
     if (this.fullBuffer?.relayout) this.fullBuffer.relayout(0, 0, this.screen.w, this.screen.h);
     this.status.y = this.screen.h - footerH;
     this.status.h = footerH;
@@ -4116,6 +3408,7 @@ export class App {
    *  the main window. Non-chat panes are lazy-grown and seeded on first entry;
    *  re-entry (including a cycle back) keeps their live state. */
   setTab(which) {
+    if (this.lastMainLeaf) this.lastMainLeaf.mainTab = which;
     this.mainTab = which;
     this.mode = which === "trajectory" ? "trajectory" : "chat";
     this.focusedWindow = "main";
@@ -4219,7 +3512,6 @@ export class App {
   #leafDepth(node, target, d = 0) {
     if (node.type === "leaf") return d;
     if (this.#contains(node.a, target) || this.#contains(node.b, target)) {
-      const d1 = node.a.type === "split" || node.a === target || this.#contains(node.a, target) ? this.#leafDepth(node.a, target, d + 1) : d + 1;
       return this.#leafDepth(this.#contains(node.a, target) ? node.a : node.b, target, d + 1);
     }
     return d;
@@ -4241,76 +3533,60 @@ export class App {
     if (this.#contains(node.b, target)) return { ...node, b: this.#prune(node.b, target) };
     return node;
   }
-  /** Rect of a leaf; the main-area rect for main leaves, the sidebar slot for list. */
-  #leafRect(leaf) {
-    const main = this.mainAreaRect();
-    if (leaf.kind === "list") return { x: 0, y: 0, w: this.sidebarVisible ? this.sidebarWidth : 0, h: this.screen.h - 1 };
-    return main;
-  }
-  /** Recompute the leaf rects and render each leaf (focused leaf renders its real
-   *  content; others draw a placeholder cell). Returns the rect map. */
   #layoutLeaves() {
-    const map = new Map();
-    const main = this.mainAreaRect();
-    const listRect = { x: 0, y: 0, w: this.sidebarVisible ? this.sidebarWidth : 0, h: this.screen.h - 1 };
-    // simple recursive rect assignment with 1-cell separators
-    const place = (node, rect, depth = 0) => {
-      if (node.type === "leaf") { map.set(node, rect); return; }
-      const border = 1;
-      if (node.dir === "right" || node.dir === "left") {
-        const total = Math.max(2, rect.w - border);
-        const r = Math.min(0.8, Math.max(0.2, node.ratio ?? 0.5));
-        const aW = Math.max(1, Math.round(total * r));
-        const bW = Math.max(1, total - aW);
-        if (node.dir === "right") {
-          place(node.a, { ...rect, w: aW }, depth + 1);
-          place(node.b, { x: rect.x + aW + border, y: rect.y, w: bW, h: rect.h }, depth + 1);
-        } else {
-          place(node.b, { ...rect, w: bW }, depth + 1);
-          place(node.a, { x: rect.x + bW + border, y: rect.y, w: aW, h: rect.h }, depth + 1);
-        }
-      } else {
-        const total = Math.max(2, rect.h - border);
-        const r = Math.min(0.8, Math.max(0.2, node.ratio ?? 0.5));
-        const aH = Math.max(1, Math.round(total * r));
-        const bH = Math.max(1, total - aH);
-        if (node.dir === "down") {
-          place(node.a, { ...rect, h: aH }, depth + 1);
-          place(node.b, { x: rect.x, y: rect.y + aH + border, w: rect.w, h: bH }, depth + 1);
-        } else {
-          place(node.b, { ...rect, h: bH }, depth + 1);
-          place(node.a, { x: rect.x, y: rect.y + bH + border, w: rect.w, h: aH }, depth + 1);
-        }
-      }
-    };
-    if (!this.winTree) { map.set(null, main); return map; }
-    place(this.winTree, this.winTree.b?.kind === "main" && this.#leafList() === this.winTree.a ? main : main);
-    // The tree root's split spans the WHOLE area, but the list leaf must occupy
-    // the sidebar slot and mains the remaining main area. Handle that by
-    // placing the list specially when it is a direct child:
-    if (this.winTree.type === "split" && this.winTree.a?.kind === "list") {
-      map.set(this.winTree.a, listRect);
-      place(this.winTree.b, main);
-    } else {
-      place(this.winTree, { x: this.sidebarVisible ? this.sidebarWidth : 0, y: 1, w: main.w, h: main.h });
-      if (this.#leafList()) map.set(this.#leafList(), listRect);
-    }
-    return map;
+    const area = this.mainAreaRect();
+    const layout = partition(this.winTree, area, this.zoomWindow ? this.lastMainLeaf : null);
+    if ([...layout.panes.values()].some(r => r.w < 24 || r.h < 7)) return partition(this.winTree, area, this.lastMainLeaf);
+    return layout;
   }
-  /** Split the focused leaf in a direction; the new window is a main window
-   *  adopting a blank session. Guards: 8 windows, depth 4, min 40x12. */
+  #activeRect() {
+    const rect = this.#layoutLeaves().panes.get(this.lastMainLeaf);
+    if (!rect || !this.winTree || rect.h < 3) return this.mainAreaRect();
+    return { ...rect, y:rect.y+1, h:rect.h-1 };
+  }
+  swapWindow() {
+    const leaves = this.#mainLeaves();
+    if (leaves.length < 2) return this.toast('请先分屏');
+    const next = leaves[(leaves.indexOf(this.lastMainLeaf)+1)%leaves.length];
+    exchange(this.winTree, this.lastMainLeaf, next);
+    this.layout(); this.redraw();
+  }
+  zoomPane() {
+    if (this.mainLeafCount()<2) return this.toast('请先分屏');
+    this.zoomWindow = !this.zoomWindow; this.layout(); this.redraw();
+  }
+  saveLayout() {
+    this.toast(storeLayout(this) ? '窗口布局已保存 · p o 恢复' : '无法保存布局，请检查隐私设置');
+  }
+  async restoreLayout() {
+    const saved=readLayout(this);
+    if (!saved) { this.toast('没有可恢复的本地布局'); return false; }
+    this.zoomWindow=false; this.winTree=saved.tree;
+    this.sidebarWanted=saved.sidebar!==false;
+    if (Number.isFinite(saved.width)) this.sidebarWidth=saved.width;
+    this.lastMainLeaf=this.focusedLeaf=this.#mainLeaves().find(l=>l.sessionId===saved.current) ?? null;
+    this.layout();
+    await this.openSession(saved.current);
+    if (this.currentSession===saved.current) this.setTab(this.lastMainLeaf?.mainTab ?? 'chat');
+    for (const leaf of this.#mainLeaves()) this.windowViews.refresh(leaf,Date.now());
+    return true;
+  }
+
   splitWindow(dir) {
     this.#ensureWinTree();
+    this.zoomWindow = false;
     const leaf = this.focusedLeaf ?? (this.focusedWindow === "list" ? this.#leafList() : this.#mainLeaves()[0]);
     if (!leaf) { this.toast("请先打开一个会话"); return false; }
     if (this.#leaves().length >= 8) { this.toast("窗口已达上限 (8)"); return false; }
     if (this.#leafDepth(this.winTree, leaf) >= 4) { this.toast("分屏嵌套已达深度上限 (4)"); return false; }
-    const r = this.#leafRect(leaf);
+    const r = this.#layoutLeaves().panes.get(leaf);
+    if (!r || leaf.kind !== 'main') { this.toast('请先聚焦主窗口'); return false; }
     if ((dir === "right" || dir === "left") && r.w < 40 * 2 + 1) { this.toast("空间不足：分屏后各窗口需 ≥40 列"); return false; }
     if ((dir === "up" || dir === "down") && r.h < 12 * 2 + 1) { this.toast("空间不足：分屏后各窗口需 ≥12 行"); return false; }
     const newLeaf = { type: "leaf", kind: "main", id: `m${Date.now()}`, sessionId: null, mainTab: "chat" };
     const node = { type: "split", dir, a: leaf, b: newLeaf, ratio: 0.5 };
     this.#replaceLeaf(leaf, node);
+    this.windowViews.park(leaf);
     this.focusedLeaf = newLeaf;
     this.lastMainLeaf = newLeaf;
     this.focusedWindow = "main";
@@ -4336,9 +3612,7 @@ export class App {
       this.lastMainLeaf = blank;
       void this.#adoptBlankSession(blank);
     } else {
-      this.focusedLeaf = mains[0];
-      this.lastMainLeaf = mains[0];
-      if (mains[0].sessionId && mains[0].sessionId !== this.chat.sessionId) this.openSession(mains[0].sessionId);
+      this.#focusLeaf(mains[0]);
     }
     this.toast(closedSession ? `已关闭窗口（会话保留在侧栏）` : "已关闭窗口");
     this.layout();
@@ -4348,19 +3622,34 @@ export class App {
   /** A blank session for a new window (reuse drafts like newSessionIn). */
   async #adoptBlankSession(leaf) {
     try {
-      const blanks = this.sessions.filter((s) => s.blank && !s.running && s.sessionId !== this.currentSession);
-      const blank = blanks.find((s) => s.cwd === process.cwd()) ?? blanks[0];
-      if (blank) { await this.refreshSessions(); leaf.sessionId = blank.sessionId; this.openSession(blank.sessionId); return; }
-      const { sessionId } = await this.api.call("session.create", { cwd: process.cwd() });
+      const used = new Set(this.#mainLeaves().map(l => l.sessionId));
+      const blanks = this.sessions.filter((s) => s.blank && !s.running && s.sessionId !== this.currentSession && !used.has(s.sessionId));
+      const cwd = this.sessions.find(s=>s.sessionId===this.currentSession)?.cwd ?? this.launchCwd ?? process.cwd();
+      const blank = blanks.find((s) => s.cwd === cwd);
+      const { sessionId } = blank ?? await this.api.call("session.create", { cwd });
       if (typeof sessionId !== "string" || !sessionId) throw new Error("Host 未返回会话 ID");
-      await this.refreshSessions();
+      if (!this.#contains(this.winTree,leaf) || leaf.sessionId) return;
       leaf.sessionId = sessionId;
-      this.openSession(sessionId);
-    } catch (e) { this.toast(`新建会话失败: ${e.message}`); }
+      if (leaf === this.lastMainLeaf && leaf.sessionId === sessionId) {
+        if (!this.sessions.some(s => s.sessionId === sessionId)) this.sessions.push({ sessionId, cwd });
+        void this.openSession(sessionId);
+        this.setTab('chat');
+      } else this.windowViews.refresh(leaf,Date.now());
+      await this.refreshSessions({ fresh: !blank });
+    } catch (e) {
+      if (!this.#contains(this.winTree,leaf) || leaf.sessionId) return;
+      const other = this.#mainLeaves().find(l => l !== leaf && l.sessionId);
+      if (other) {
+        this.winTree = this.#prune(this.winTree, leaf);
+        if (leaf === this.lastMainLeaf) this.#focusLeaf(other);
+      } else if (leaf === this.lastMainLeaf) leaf.sessionId = this.currentSession;
+      this.layout(); this.toast(`新建会话失败: ${e.message}`);
+    }
   }
   /** Focus the given leaf (tree-aware). */
   #focusLeaf(leaf) {
     if (!leaf) return;
+    if (leaf.kind === 'main' && this.lastMainLeaf !== leaf) this.windowViews.park(this.lastMainLeaf);
     this.focusedLeaf = leaf;
     if (leaf.kind === "list") {
       this.focusedWindow = "list";
@@ -4369,41 +3658,15 @@ export class App {
       this.focusedWindow = "main";
       this.lastMainLeaf = leaf;
       const tab = leaf.mainTab ?? "chat";
+      if (leaf.sessionId && leaf.sessionId !== this.chat.sessionId) void this.openSession(leaf.sessionId);
       if (tab !== this.mainTab) this.setTab(tab);
       else { const pane = this.paneWidget(); this.focus(pane ?? this.chat); }
-      if (leaf.sessionId && leaf.sessionId !== this.chat.sessionId) this.openSession(leaf.sessionId);
+      this.layout();
     }
     this.redraw();
   }
 
-  /** Hit-test a split separator position (within ±1). */
-  #hitSplitSeparator(px, py) {
-    const walk = (node, rect) => {
-      if (node.type !== "split") return null;
-      const border = 1;
-      if (node.dir === "right" || node.dir === "left") {
-        const total = Math.max(2, rect.w - border);
-        const r = Math.min(0.8, Math.max(0.2, node.ratio ?? 0.5));
-        const aW = Math.max(1, Math.round(total * r));
-        const x = rect.x + aW;
-        if (Math.abs(px - x) <= 1 && py >= rect.y && py < rect.y + rect.h) return { node, rect };
-        // recurse into the child containing the pointer
-        const child = px < x ? node.a : node.b;
-        const childRect = px < x ? { ...rect, w: aW } : { x: rect.x + aW + border, y: rect.y, w: Math.max(1, total - aW), h: rect.h };
-        return walk(child, childRect);
-      }
-      const total = Math.max(2, rect.h - border);
-      const r = Math.min(0.8, Math.max(0.2, node.ratio ?? 0.5));
-      const aH = Math.max(1, Math.round(total * r));
-      const y = rect.y + aH;
-      if (Math.abs(py - y) <= 1 && px >= rect.x && px < rect.x + rect.w) return { node, rect };
-      const child = py < y ? node.a : node.b;
-      const childRect = py < y ? { ...rect, h: aH } : { x: rect.x, y: rect.y + aH + border, w: rect.w, h: Math.max(1, total - aH) };
-      return walk(child, childRect);
-    };
-    const rootRect = { x: this.sidebarVisible ? this.sidebarWidth : 0, y: 1, w: this.mainAreaRect().w, h: this.mainAreaRect().h };
-    return walk(this.winTree, rootRect);
-  }
+  #hitSplitSeparator(x, y) { return dividerAt(this.#layoutLeaves(),x,y); }
 
   /** Prefix rows for the panel reference page — THE SAME table the engine
    *  dispatches (single source of truth; chars from prefixKeys config). */
@@ -4415,7 +3678,7 @@ export class App {
       ["history", "输入历史搜索（可筛选）", "最近 50 条提问"],
       ["rewind", "回退（分支会话 + 原消息回填）", "/rewind"],
       ["model", "切换模型", "Ctrl+M 已释放"],
-      ["theme", "配色主题", "Ctrl+D 已释放"],
+      ["theme", "配色主题", "/theme"],
       ["permission", "权限模式（沙箱 + 审批）", "F8 已释放"],
       ["config", "打开配置文件（改 prefixKeys 前缀键）", "Ctrl+K"],
       ["help", "帮助（按场景）", "Shift+/ 或前缀 ?"],
@@ -4431,15 +3694,32 @@ export class App {
   splitLeaves() { return this.#leaves(); }
   mainLeafCount() { return this.#mainLeaves().length; }
 
+  get dshLabel() { return `DSH ${this.dshSource}`; }
+
+  resolveDshVersion(host, local = installedDshVersion) {
+    const version = releaseVersion(host?.dshVersion ?? host?.runtimeVersion ?? host?.version);
+    if (version) {
+      this.dshVersion = version;
+      this.dshSource = 'Host';
+    } else if (this.dshVersion === 'unknown') {
+      this.dshVersion = local();
+      this.dshSource = '本机 CLI';
+    }
+  }
+
   async checkUpdates(target = null, notify = false) {
     const specs = {
-      dsh: { package: "@deepseek-ai/dsh", current: this.dshVersion, label: "DeepSeek Harness" },
+      dsh: { package: "@deepseek-ai/dsh", current: this.dshVersion, label: this.dshLabel },
       tui: { package: "dsh-neotui", current: TUI_VERSION, label: "dsh-neotui" },
     };
     const keys = target ? [target] : Object.keys(specs);
     await Promise.all(keys.map(async (key) => {
       const spec = specs[key];
       if (!spec) return;
+      if (spec.current === 'unknown') {
+        if (notify) this.toast('当前版本未知，无法检查更新');
+        return;
+      }
       this.versionChecks[key] = { state: "checking", latest: null };
       this.redraw();
       try {
@@ -4504,8 +3784,13 @@ export class App {
     // The focused window follows what is actually focused: the session list when
     // the sidebar is focused, the main window for chat / its input / the active
     // tab's pane. Overlays (modal) never change the focused window.
-    if (w === this.sidebar) this.focusedWindow = "list";
-    else if (w === this.chat || w === this.chat?.input || w === this.paneWidget()) this.focusedWindow = "main";
+    if (w === this.sidebar) {
+      this.focusedWindow = 'list';
+      if (this.winTree) this.focusedLeaf = this.#leafList();
+    } else if (w === this.chat || w === this.chat?.input || w === this.paneWidget()) {
+      this.focusedWindow = 'main';
+      if (this.lastMainLeaf) this.focusedLeaf = this.lastMainLeaf;
+    }
   }
 
   openMenu(items, ev) {
@@ -4517,7 +3802,7 @@ export class App {
     this.redraw();
   }
 
-  closePopup() { this.popup = null; this.redraw(); }
+  closePopup() { this.popup = null; this.#showNextPrompt(); this.redraw(); }
 
   #promptKey(type, frame) {
     return `${type}:${frame.__rpcId ?? frame.rpcId ?? frame.approvalId ?? frame.questions?.map((q) => q.id).join("|") ?? frame.sessionId}`;
@@ -4607,6 +3892,7 @@ export class App {
    */
   pollTick(now = Date.now()) {
     this.chat.pollTailTick(now);
+    if (this.winTree && !this.fullBuffer && !this.searchActive) for (const leaf of this.#mainLeaves()) this.windowViews.refresh(leaf,now);
     const enteredList = this.focusedWindow === "list" && this.lastPollFocus !== "list";
     this.lastPollFocus = this.focusedWindow;
     if (enteredList || now - this.lastListRefresh >= this.listRefreshMs()) {
@@ -4618,22 +3904,48 @@ export class App {
     return this.chat.pollSlow ? 2000 : (this.chat.running ? 500 : 1500);
   }
 
-  async init() {
+  async init({ resume, cwd } = {}) {
+    this.launchCwd = cwd;
+    // On a single-socket operator connection, workspace.list itself opens the
+    // mux. Install handlers before the first read so the baseline isn't lost.
+    this.api.onFrame = (frame) => this.#onFrame(frame);
+    this.api.onHostFrame = (frame) => this.#onHostFrame(frame);
+    this.api.onStateChange = (s, info) => {
+      const prev = this.connState;
+      this.connState = s; this.connectionInfo = info; this.redraw();
+      if (s === 'connected' && !['connected','connecting'].includes(prev)) {
+        this.toast('已恢复连接'); void this.refreshSessions();
+      }
+    };
+    let host;
     try {
-      const host = await this.api.call("host.describe");
+      host = await this.api.call("host.describe");
       this.provider = host.provider ?? "";
       this.model = host.model ?? "";
     } catch (e) { this.log(`[app] host.describe: ${e.message}`); }
-    void this.checkUpdates();
+    this.resolveDshVersion(host);
+    if (loadTuiConfig().checkUpdates !== false && !privacySettings().incognito) void this.checkUpdates();
     await this.refreshSessions();
+    this.endWorkspaceFollow = this.api.followWorkspaces?.(snapshot => {
+      this.workspaceSnapshot = snapshot;
+      if (!snapshot) return;
+      this.workspaceItems = snapshot.items;
+      this.archivedSessionIds = snapshot.archivedSessionIds;
+      this.sidebar.setData(this.workspaceItems, this.sessions, this.archivedSessionIds, this.currentSession);
+      this.redraw();
+    });
     // A /restart handoff carries the session to reopen: resume it instead of
     // minting a fresh blank session (which was leaking a stray "new session"
     // into 未分组 on every restart).
     const resumeId = process.env.DSH_TUI_RESUME_SESSION;
-    if (resumeId && this.sessions.some((s) => s.sessionId === resumeId)) {
+    if (resume) {
+      await this.openSession(resume);
+    } else if (resumeId && this.sessions.some((s) => s.sessionId === resumeId)) {
       await this.openSession(resumeId);
       const scroll = Number(process.env.DSH_TUI_RESUME_SCROLL);
       if (Number.isFinite(scroll)) { this.chat.view.follow = process.env.DSH_TUI_RESUME_FOLLOW === "1"; this.chat.view.scrollY = this.chat.view.follow ? this.chat.view.maxScroll() : Math.max(0, Math.min(this.chat.view.maxScroll(), scroll)); }
+    } else if (!this.currentSession && loadTuiConfig().restoreLayout === true && await this.restoreLayout()) {
+      // Explicit --session and /restart take precedence over saved layouts.
     } else if (!this.currentSession) {
       // Open on a blank session at the launch directory (reusing an existing
       // draft when available) so the blank-session homepage shows immediately
@@ -4642,9 +3954,6 @@ export class App {
     }
     this.api.connectMux();
     this.api.connectHost();
-    this.api.onFrame = (frame) => this.#onFrame(frame);
-    this.api.onHostFrame = (frame) => this.#onHostFrame(frame);
-    this.api.onStateChange = (s) => { this.connState = s; this.redraw(); };
     this.#startPolling();
     // WezTerm ships with enable_kitty_keyboard = false: the terminal ignores
     // our CSI > 1u request AND the CSI ? u query, so Shift+Enter arrives as a
@@ -4659,22 +3968,31 @@ export class App {
     }
   }
 
-  async refreshSessions() {
+  refreshSessions({ fresh = false } = {}) {
+    // A slow Host must still get to publish its answer before the next poll.
+    // But a read that began before session.create cannot establish the new
+    // session's cwd. Queue one post-mutation read, sharing it across waiters.
+    if (fresh && this.sessionsInFlight) return this.sessionsInFlight.then(() => this.refreshSessions());
+    return this.sessionsInFlight ??= this.#readSessions().finally(() => { this.sessionsInFlight = null; });
+  }
+
+  async #readSessions() {
     const seq = ++this.refreshSessionsSeq;
     try {
       const [list, workspaces] = await Promise.all([
         this.api.call("session.list"),
-        this.api.call("workspace.list").catch((error) => {
+        this.workspaceSnapshot ?? this.api.call("workspace.list").catch((error) => {
           // 0.1.5 removed workspace/list; its replacement (workspace/follow) may
           // still be missing on a stripped host. Sessions then render ungrouped.
-          this.api.degrade?.("workspace-list", `工作区分组不可用（${error?.message ?? error}），已按「未分组」显示`);
-          return { items: [], archivedSessionIds: [] };
+          this.api.degrade?.("workspace-list", `工作区分组不可用（${error?.message ?? error}），保留上次结果`);
+          return { items: this.workspaceItems, archivedSessionIds: this.archivedSessionIds };
         }),
       ]);
       if (seq !== this.refreshSessionsSeq) return;
       this.sessions = [...list.items].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-      this.workspaceItems = workspaces.items ?? [];
-      this.archivedSessionIds = workspaces.archivedSessionIds ?? [];
+      this.notifications.onSessions(this.sessions);
+      this.workspaceItems = (this.workspaceSnapshot ?? workspaces).items ?? [];
+      this.archivedSessionIds = (this.workspaceSnapshot ?? workspaces).archivedSessionIds ?? [];
       this.sidebar.setData(this.workspaceItems, this.sessions, this.archivedSessionIds, this.currentSession);
       this.redraw();
     } catch (e) {
@@ -4692,6 +4010,7 @@ export class App {
 
   /** Public entry for frame injection (scripted tests, future RPC). */
   injectFrame(frame) {
+    this.notifications.onFrame(frame);
     switch (frame.type) {
       case "question/requested":
       case "approval/requested": {
@@ -4757,13 +4076,14 @@ export class App {
   hostFrame(frame) { this.#onHostFrame(frame); }
 
   #onHostFrame(frame) {
+    this.notifications.onFrame(frame);
     if (frame.type === "host/session-added" || frame.type === "host/session-removed") {
       this.refreshSessions();
     } else if (frame.type === "host/session-status") {
       const session = this.sessions.find((s) => s.sessionId === frame.sessionId);
       if (session) session.running = frame.running;
       if (frame.sessionId === this.currentSession) this.chat.running = frame.running || this.chat.nodes.some((n) => n.kind === "turn-progress" && n.streaming);
-      this.sidebar.setData(this.workspaceItems ?? [], this.sessions, [], this.currentSession);
+      this.sidebar.setData(this.workspaceItems ?? [], this.sessions, this.archivedSessionIds ?? [], this.currentSession);
     } else if (["host/workspace-changed", "host/workspace-removed", "host/workspace-order-changed", "host/archived-sessions-changed"].includes(frame.type)) {
       // Other clients (or the daemon itself) mutate workspaces / archives;
       // refresh immediately instead of waiting for the next poll tick.
@@ -4781,6 +4101,8 @@ export class App {
     const s = item.data;
     this.openMenu([
       { label: "打开", action: () => this.openSession(s.sessionId) },
+      { label: this.sessionLibrary.get(s.sessionId).pinned ? '取消置顶' : '置顶', action: () => this.sessionLibrary.togglePin(s.sessionId) },
+      { label: this.sessionLibrary.get(s.sessionId).starred ? '取消收藏' : '收藏', action: () => this.sessionLibrary.toggleStar(s.sessionId) },
       { label: "重命名", action: () => this.renameSession(s) },
       { label: "上移", action: () => this.moveSession(s, -1) },
       { label: "下移", action: () => this.moveSession(s, 1) },
@@ -4868,13 +4190,14 @@ export class App {
     const title = input.value.trim();
     if (title === "") { this.toast("标题不能为空"); return; }
     this.api.call("session.rename", { sessionId: s.sessionId, title })
-      .then(() => { this.#closeRename(); this.refreshSessions(); })
+      .then(() => { if (this.renameInput === input) this.#closeRename(); this.refreshSessions(); })
       .catch((e) => this.toast(`重命名失败: ${e.message}`));
   }
 
   #closeRename() {
     this.popup = null;
     this.renameInput = null;
+    this.#showNextPrompt();
     this.focus(this.chat);
     this.redraw();
   }
@@ -4928,45 +4251,16 @@ export class App {
     const title = input.value.trim();
     if (title === "") { this.toast("标题不能为空"); return; }
     this.api.call("workspace.rename", { workspaceId: group.workspaceId, title })
-      .then(() => { this.#closeRename(); this.refreshSessions(); })
+      .then(() => { if (this.renameInput === input) this.#closeRename(); this.refreshSessions(); })
       .catch((e) => this.toast(`重命名失败: ${e.message}`));
   }
 
-  /** Fork the whole session, or — with `atSeq` — everything up to that message
-   *  (web forkAt parity: branch from a chosen point of a completed turn). */
-  /** /btw side question: a single-turn, tool-less answer from the session
-   *  context without interrupting the running turn. Runs the standalone
-   *  side-question.mjs in a child process (the API key never enters this
-   *  process); the answer shows in a scrollable popup. */
-  async sideQuestion(question) {
-    const q = String(question ?? "").trim();
-    if (!q) { this.toast("/btw <问题> — 请输入问题"); return; }
-    this.toast("侧问中…（单轮、无工具，不打断主回合）");
-    // context: the most recent visible transcript lines, capped
-    const context = (this.chat.nodes ?? [])
-      .flatMap((n) => (n.blocks ?? []).map((b) => b.text ?? ""))
-      .filter((t) => t.trim())
-      .slice(-6).join("\n").slice(0, 6000);
-    let answer = null, err = null;
-    const run = this.sideQuestionRunner;
-    if (run) {
-      try { ({ answer, err } = await run(q, context)); } catch (e) { err = String(e?.message ?? e); }
-    } else {
-      err = "sideQuestionRunner 未配置";
-    }
-    if (err || answer == null) { this.toast(`侧问失败: ${err ?? "无返回"}`); return; }
-    const lines = answer.split("\n").map((l) => truncate(l, Math.min(78, this.screen.w - 8)));
-    const h = Math.min(Math.max(6, lines.length + 2), Math.max(8, this.screen.h - 6));
-    this.overlay = new Popup({
-      x: Math.max(0, Math.floor((this.screen.w - Math.min(80, this.screen.w - 4)) / 2)),
-      y: Math.max(0, Math.floor(this.screen.h / 2) - Math.floor(h / 2)),
-      w: Math.min(80, this.screen.w - 4), h,
-      title: `侧问 · ${truncate(q, 40)} · ↑↓ 滚动 · Esc 关闭`,
-      lines, scrollable: true, buttons: [],
-      onAction: () => { this.overlay = null; this.focus(this.chat); this.redraw(); },
-    });
-    this.focus(this.overlay);
-    this.redraw();
+  sideQuestion(question) { return askSideQuestion(this, question); }
+
+  showDiffBuffer() {
+    const localRoot = this.localHost ? this.sessions.find(s => s.sessionId === this.currentSession)?.cwd : null;
+    const panel = new DiffPanel(this, { localRoot });
+    this.openFullBuffer(panel); void panel.load();
   }
 
   /** Scenario help: `?` (Shift+/) routes by the focused pane; the prefix
@@ -4983,31 +4277,40 @@ export class App {
       pushTitle("会话树（侧栏）帮助");
       pushRow("↑/↓", "选择会话 / 分组       Enter 打开（组=折叠/展开）");
       pushRow("Space", "组: 折叠/展开并回到组顶点");
-      pushRow("Tab", "会话预览卡片（纯开关，焦点不离开；↑↓ 跟随）");
+      pushRow("p", "会话预览卡片（纯开关，焦点不离开；↑↓ 跟随）");
+      pushRow("Tab", "切换侧栏与主窗口");
+      pushRow("h j k l", "收起或回组 / 下一项 / 上一项 / 展开       gg / G 首尾");
       pushRow("Ctrl+R", "会话菜单（重命名/移动/归档/删除/分叉/导出）");
       pushRow("[ / ]", "把会话移入上一/下一分组");
-      pushRow("Ctrl+N", "新建会话（优先复用空白草稿）");
+      pushRow("n", "新建会话（优先复用空白草稿）");
       pushRow("Ctrl+O", "附件管理器 / 文件选择器");
     } else if (scenario === "chat") {
       pushTitle("对话场景帮助");
-      pushRow("g / G", "跳到首个 / 最新正文块       ↑/↓ 滚动历史");
+      pushRow(`${kb.insert.key} / Esc`, "进入输入 / 回到 NORMAL；Enter 发送，Ctrl+J 换行");
+      const leader = loadTuiConfig().leaderKey;
+      pushRow(`${!leader || leader === ' ' ? 'Space' : leader} / :`, `快捷导航 / 模糊命令面板；${kb.panel.key} 控制面板`);
+      pushRow("gg / G", "跳到首个 / 最新正文块；j/k 移动块，Ctrl+U/D 翻半页");
+      pushRow("/ · n / N", "会话内搜索、下一个 / 上一个；Esc 清除高亮");
+      pushRow("za / zM / zR", "切换当前折叠 / 全部折叠 / 展开");
+      pushRow("p r/l/u/n", "右/左/上/下分屏；p x 交换，p z 最大化，p c 关闭");
+      pushRow("p s / p o", "保存 / 恢复布局；Tab 轮转焦点；- 返回搜索或上一会话");
       pushRow("[ / ]", "上一 / 下一提问的终点       Ctrl+E 步跳");
       pushRow("t / b", "全部思考块 / 工具块 展开折叠");
-      pushRow("v / Shift+V", "正文块选择（复制走 OSC 52）");
+      pushRow("v / Shift+V", "选字符 / 选行；y 复制块或选区（OSC 52）");
       pushRow("Ctrl+R", "块菜单（复制/展开/分叉/文件预览）");
       pushRow("Ctrl+B", "侧栏显示/隐藏");
       pushRow(`?`, `本帮助（${scenario}场景）      双击 Ctrl+C 退出`);
       pushTitle("对话中的常用命令");
-      pushRow("", SLASH_COMMANDS.map((c) => `${c.name}${c.hint ? " " + c.hint : ""}`).join(" · "));
+      for (const c of SLASH_COMMANDS) pushRow(c.name, `${c.hint ?? ''} ${c.desc}`);
       pushRow("", "Tab：输入中补全路径 / /命令（候选栏 ↑↓ 循环）");
     } else {
       pushTitle("全局约定");
       pushRow("Esc 层级", "输入 → 关命令栏 → 面板；NORMAL Esc 中断回合，INSERT 不打断");
       pushRow("Ctrl+Space", "控制面板 → 前缀页（首屏）");
       pushTitle("前缀键（Ctrl+Space 后按）");
-      for (const [k, d, hint] of ControlPanel.prototype.prefixRows()) pushRow(k, `${d}${hint ? " · " + hint : ""}`);
-      pushRow("Ctrl+P / F9", "命令面板 / 模式选择       Ctrl+G 目标 · Ctrl+T 轨迹页");
-      pushRow("Ctrl+K / Ctrl+H", "编辑配置 / 技能");
+      for (const [k, d, hint] of this.prefixRowsData()) pushRow(k, `${d}${hint ? " · " + hint : ""}`);
+      pushRow("Ctrl+P / F9", "命令目录 / 模式选择       Ctrl+G 目标 · Shift+Tab 循环标签");
+      pushRow("Ctrl+K / Ctrl+H", "编辑配置 / 上一个标签");
       pushRow("双击 Ctrl+C / Ctrl+Q", "退出 TUI");
       pushRow("? / 前缀页 ?", "本帮助（按场景）");
     }
@@ -5031,11 +4334,16 @@ export class App {
     const input = this.chat.input;
     const editor = process.env.VISUAL || process.env.EDITOR || "";
     if (!editor) { this.toast("未设置 $VISUAL/$EDITOR，无法打开外部编辑器"); return; }
-    const tmp = join(tmpdir(), `dsh-tui-draft-${process.pid}-${Date.now()}.txt`);
-    try { writeFileSync(tmp, input.value, "utf8"); } catch (e) { this.toast(`草稿写入失败: ${e.message}`); return; }
+    const tmp = join(tmpdir(), `dsh-tui-draft-${randomUUID()}.txt`);
+    try { writeFileSync(tmp, input.value, {encoding:'utf8',flag:'wx',mode:0o600}); } catch (e) { this.toast(`草稿写入失败: ${e.message}`); return; }
     const runner = this.externalEditRunner ?? ((file) => {
-      const res = spawnSync(editor, [file], { stdio: "inherit" });
-      return res.status;
+      const [cmd,...args] = editor.trim().split(/\s+/);
+      this.term?.stop?.();
+      try {
+        const res = spawnSync(cmd, [...args,file], { stdio: 'inherit' });
+        if (res.error) throw res.error;
+        return res.status ?? 1;
+      } finally { this.term?.start?.(); this.screen.prev=null; this.redraw(); }
     });
     let status = 0;
     try { status = Number(runner(tmp) ?? 0); } catch (e) { status = 1; this.toast(`编辑器失败: ${e.message}`); }
@@ -5056,7 +4364,7 @@ export class App {
   showHistorySearch() {
     const merged = [];
     const seen = new Set();
-    for (const t of [...this.chat.input.history, ...promptHistory()]) {
+    for (const t of [...this.chat.input.history.slice().reverse(), ...promptHistory(this.drafts.workspace(this.currentSession))]) {
       const s = String(t ?? "").trim();
       if (!s || seen.has(s)) continue;
       seen.add(s); merged.push(s);
@@ -5201,9 +4509,9 @@ export class App {
     const items = [];
     this.chat.nodes.forEach((node, i) => {
       let text = "";
-      if (node.kind === "user") text = node.text ?? "";
+      if (node.kind === "user") text = node.text ?? node.blocks?.filter(b=>b.type==='text').map(b=>b.text).join(' ') ?? '';
       else if (node.kind === "assistant") {
-        text = (node.blocks ?? []).map((b) => (b.kind === "text" ? b.text : b.kind === "tool" ? `[${b.name}]` : "")).join(" ");
+        text = (node.blocks ?? []).map(b => b.text ?? (b.name ? `[${b.name}]` : '')).join(' ');
       }
       if (text.trim()) items.push({ label: truncate(text.replace(/\s+/g, " "), 60), hint: node.kind, idx: i, keywords: text });
     });
@@ -5213,23 +4521,23 @@ export class App {
       x: Math.floor((this.screen.w - w) / 2), y: Math.floor((this.screen.h - h) / 2),
       w, h, title: "会话内搜索", items,
       onCancel: () => this.closeOverlay(),
-      onPick: (it) => { this.searchQuery = picker.query || null; this.searchQueryTarget = null; this.closeOverlay(); this.chat.jumpToNode(it.idx); },
+      onPick: (it) => { this.searchQuery = picker.query || null; this.searchQueryTarget = null; this.findResults = picker.filtered().map(i=>i.idx); this.findIndex=this.findResults.indexOf(it.idx); this.closeOverlay(); this.chat.jumpToNode(it.idx); this.chat.queueRebuild(); },
     });
     this.overlay = picker;
     this.redraw();
   }
 
-  async exportSession(s) {
+  showExport() {
+    const session = this.sessions.find(s => s.sessionId === this.currentSession);
+    if (!session) return this.toast('请先选择会话');
+    this.overlay = new ExportPanel(this, session); this.redraw();
+  }
+
+  async exportSession(s, format = 'zip', options = {}) {
     this.toast("导出中…");
     try {
-      const res = await fetch(`${this.api.base}/api/session.export?sessionId=${encodeURIComponent(s.sessionId)}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      const { writeFileSync } = await import("node:fs");
-      const { join } = await import("node:path");
-      const file = join(process.cwd(), `session-${s.sessionId.slice(0, 8)}-${Date.now()}.zip`);
-      writeFileSync(file, buf);
-      this.toast(`已导出 ${Math.round(buf.length / 1024)}KB → ${file}`);
+      const file = await saveSession(this, s, format, options);
+      this.toast(`已导出至本机 → ${file}`);
     } catch (e) { this.toast(`导出失败: ${e.message}`); }
   }
 
@@ -5252,14 +4560,20 @@ export class App {
   }
 
   async newSessionIn(group = null) {
+    const epoch = this.sessionEpoch, leaf = this.lastMainLeaf;
+    const request = this.creatingSession = Symbol();
+    const current = () => this.creatingSession === request && this.sessionEpoch === epoch && this.lastMainLeaf === leaf;
     // Reuse an existing empty draft instead of minting a fresh blank session on
     // every "new session" click (this is how the meaningless blank sessions pile
     // up). Prefer a draft at the same directory (e.g. the launch cwd on open).
-    const blanks = this.sessions.filter((s) => s.blank && !s.running && s.sessionId !== this.currentSession);
-    const blank = blanks.find((s) => s.cwd === process.cwd()) ?? blanks[0];
+    const occupied = new Set(this.#mainLeaves().map(l => l.sessionId));
+    const blanks = this.sessions.filter((s) => s.blank && !s.running && s.sessionId !== this.currentSession && !occupied.has(s.sessionId));
+    const cwd = group?.path ?? this.launchCwd ?? this.sessions.find(s => s.sessionId === this.currentSession)?.cwd ?? process.cwd();
+    const blank = blanks.find((s) => s.cwd === cwd);
     if (blank && (group?.workspaceId == null || this.#sessionInWorkspace(blank.sessionId, group.workspaceId))) {
       await this.refreshSessions();
-      this.openSession(blank.sessionId);
+      if (!current()) return;
+      await this.openSession(blank.sessionId);
       this.toast("已打开空白会话（复用草稿）");
       return;
     }
@@ -5267,11 +4581,12 @@ export class App {
     try {
       const payload = group?.workspaceId != null
         ? { workspaceId: group.workspaceId }
-        : { cwd: group?.path ?? process.cwd() };
+        : { cwd };
       const { sessionId } = await this.api.call("session.create", payload);
       if (typeof sessionId !== "string" || !sessionId) throw new Error("Host 未返回会话 ID");
-      await this.refreshSessions();
-      this.openSession(sessionId);
+      await this.refreshSessions({ fresh: true });
+      if (!current()) return;
+      await this.openSession(sessionId);
     } catch (e) { this.toast(`创建失败: ${e.message}`); }
   }
 
@@ -5284,18 +4599,53 @@ export class App {
 
   async openSession(sessionId) {
     if (typeof sessionId !== "string" || !sessionId) { this.toast("无法打开会话：缺少会话 ID"); return; }
+    if (this.fullBuffer instanceof CachePanel) this.closeFullBuffer();
+    if (this.lastMainLeaf && this.lastMainLeaf.sessionId !== sessionId) {
+      const existing = this.#mainLeaves().find(l=>l.sessionId === sessionId);
+      if (existing) {
+        this.windowViews.park(this.lastMainLeaf);
+        this.lastMainLeaf = existing;
+        if (this.focusedWindow !== 'list') this.focusedLeaf = existing;
+        this.layout();
+      } else Object.assign(this.lastMainLeaf,{sessionId,scroll:0,follow:true});
+    }
     const epoch = ++this.sessionEpoch;
     // Draft mirror: park the current session's unsubmitted text under its id
     // so switching back restores exactly what was being typed (web parity).
     const prevId = this.currentSession;
-    if (prevId && prevId !== sessionId) this.draftsBySession.set(prevId, this.chat.input?.value ?? "");
+    if (prevId && prevId !== sessionId) this.drafts.save(prevId, this.chat);
     if (sessionId !== this.currentSession && !this.searchActive) {
       // A scoped result highlight belongs to the session it was opened from;
       // ordinary sidebar/session switches must not leak it into another chat.
       this.searchQuery = null;
       this.searchQueryTarget = null;
+      this.findResults = null;
     }
     this.currentSession = sessionId;
+    if (prevId !== sessionId) {
+      // Input may arrive while the first session is still being created. Keep
+      // those edits, but never copy the previous session's draft on a switch.
+      const { input } = this.chat;
+      const early = !prevId && !this.chat.sessionId && input.value;
+      const { pendingPaste, pasteMark } = input;
+      this.chat.sessionId = sessionId;
+      this.drafts.restore(sessionId, this.chat);
+      if (early) {
+        const offset = input.value ? graphemes(input.value).length + 1 : 0;
+        if (input.value) {
+          // Append as one undoable edit. Leave INSERT so a pending Enter cannot
+          // send the combination before the user has seen the restored text.
+          input.cursor = offset - 1;
+          input.insert(`\n${early}`);
+          if (this.focused === input) this.focus(this.chat);
+          this.toast('已将启动时输入追加到原草稿，请检查后再发送 · 可撤销');
+        } else input.setValue(early);
+        if (pendingPaste && pasteMark) {
+          input.pendingPaste = pendingPaste;
+          input.pasteMark = { start: offset + pasteMark.start, end: offset + pasteMark.end };
+        }
+      }
+    }
     this.projections = { ...(this.projectionsBySession.get(sessionId) ?? {}) };
     this.tokenUsage = this.projections.tokenUsage ?? null;
     this.currentModel = null;
@@ -5306,13 +4656,19 @@ export class App {
     // re-pushes the full snapshot on every fresh mux connection)
     const snap = this.jobsBySession.get(sessionId);
     this.jobs = snap ?? [];
-    if (snap !== undefined) {
+    if (this.api.current) {
+      this.chat.running = this.sessions.find(s => s.sessionId === sessionId)?.running === true;
+    } else if (snap !== undefined) {
       this.chat.running = snap.some((j) => j.status === "running");
     } else if (this.api.connected && typeof this.api.refreshMux === "function") {
       this.api.refreshMux();
     }
     await this.chat.open(sessionId, epoch);
     if (epoch !== this.sessionEpoch || sessionId !== this.currentSession) return;
+    if (this.lastMainLeaf?.sessionId === sessionId && this.lastMainLeaf.follow === false) {
+      this.chat.view.follow = false;
+      this.chat.view.scrollY = Math.min(this.chat.view.maxScroll(),this.lastMainLeaf.scroll ?? 0);
+    }
     // Live transcript: the durable `session/follow` stream replaces the tail
     // poll as the primary path. Every switch/resume/reload funnels through here,
     // so an older subscription is always replaced — and a stale open (epoch
@@ -5321,7 +4677,7 @@ export class App {
     // session: the fresh baseline replays an in-flight attempt into the
     // transcript this open just rebuilt.
     this.api.followSession?.(sessionId, { restart: true });
-    this.chat.input?.setValue(this.draftsBySession.get(sessionId) ?? "");
+    this.sessionLibrary?.visit(sessionId);
     // A sidebar Enter intentionally preserves sidebar focus, but every
     // session-scoped panel must immediately follow the newly opened session.
     if (this.mainTab === "trajectory" && this.trajectoryPanel) await this.trajectoryPanel.load(sessionId);
@@ -5343,12 +4699,13 @@ export class App {
       this.currentModel = res.current ?? null;
       try {
         const settings = await this.api.call("settings.describe");
+        if (sessionId !== this.currentSession || epoch !== this.sessionEpoch) return;
         const providers = settings.namespaces?.find((ns) => ns.ns === "llm-pi-ai")?.value?.providers ?? {};
         const profile = providers[this.currentModel?.provider];
         const model = profile?.models?.find((entry) => entry.id === this.currentModel?.model);
         if (this.currentModel && model?.input) this.currentModel.input = [...model.input];
       } catch {}
-    } catch { this.currentModel = null; }
+    } catch { if (sessionId === this.currentSession && epoch === this.sessionEpoch) this.currentModel = null; }
   }
 
   copyText(text) {
@@ -5382,6 +4739,7 @@ export class App {
    *  with the sidebar/chat/trajectory pane focus instead of fighting it. */
   openFullBuffer(panel) {
     if (!panel) return;
+    if (this.fullBuffer && this.fullBuffer !== panel) { this.fullBuffer.cancel?.(); this.fullBuffer.dispose?.(); }
     this.fullBuffer = panel;
     panel.relayout(0, 0, this.screen.w, this.screen.h);
     this.focus(panel);
@@ -5389,6 +4747,7 @@ export class App {
   }
   closeFullBuffer() {
     if (!this.fullBuffer) return true;
+    this.fullBuffer.cancel?.(); this.fullBuffer.dispose?.();
     this.fullBuffer = null;
     this.focus(this.chat);
     this.layout();
@@ -5457,13 +4816,60 @@ export class App {
   showSettingsBuffer() { if (!this.settingsPanel) this.settingsPanel = new SettingsPanel(this); this.openFullBuffer(this.settingsPanel); this.settingsPanel.load(); }
   showModelsBuffer() { if (!this.modelPanel) this.modelPanel = new ModelPanel(this); this.openFullBuffer(this.modelPanel); this.modelPanel.load(); }
   showSubagentBuffer() { this.setTab("subagent"); }
+  showAgentTree(monitor = false) {
+    const panel = this.subagentPanel ??= new AgentPanel(this);
+    this.openFullBuffer(panel); void panel.load(this.currentSession, monitor ? 'monitor' : 'tree');
+  }
+  onPrivacyChange({ key, kind, draftPolicyChanged = false } = { kind: 'all' }) {
+    const cancelDraftWrites = draftPolicyChanged || key === 'incognito' || key === 'persistDrafts' || kind === 'drafts' || kind === 'all';
+    this.drafts.clearHistory({ cancelDraftWrites });
+    PrivacyPanel.refreshHistory(this, this.drafts.workspace(this.currentSession));
+    this.sidebar.setData(this.workspaceItems ?? [], this.sessions, this.archivedSessionIds ?? [], this.currentSession);
+  }
+  showPrivacy() { this.overlay=new PrivacyPanel(this,this.drafts.workspace(this.currentSession)); this.redraw(); }
+  showCache() {
+    if (!this.currentSession) { this.toast('请先打开会话'); return; }
+    const panel = new CachePanel(this);
+    this.openFullBuffer(panel);
+    void panel.load().catch(() => { if (this.fullBuffer === panel) this.toast('无法读取缓存用量'); });
+  }
+  showLeader() { this.overlay=new Leader(this); this.redraw(); }
+  showLibrary() { this.overlay = new SessionLibrary(this); this.redraw(); }
+  showCommands() {
+    const palette = buildCommandPalette(this);
+    for (const entry of SLASH_COMMANDS.filter(e=>!e.hint && !['/compact','/plan','/feedback','/commands'].includes(e.name))) {
+      palette.items.push({ label:entry.desc, hint:entry.name, keywords:entry.name, action:()=>this.chat.send(entry.name) });
+    }
+    for (const [group,[name,entries]] of Object.entries(leaderGroups(this))) {
+      if (typeof entries==='function') continue;
+      const prefix = loadTuiConfig().leaderKey || 'Space';
+      for (const [key,[label,action]] of Object.entries(entries)) palette.items.push({label:`${name} · ${label}`,hint:`${prefix} ${group} ${key}`,action});
+    }
+    this.overlay=palette; this.redraw();
+  }
+  showAdvancedSearch() {
+    this.advancedSearchPanel ??= new AdvancedSearchPanel(this);
+    this.openFullBuffer(this.advancedSearchPanel);
+  }
+  async jumpToSearchResult(hit, panel) {
+    if (this.fullBuffer !== panel) return;
+    this.closeFullBuffer();
+    this.searchReturn = panel;
+    await this.#jumpSearchResult({ kind:'match', session:{sessionId:hit.sessionId},
+      match:{...hit,nodeIdx:0}, query:hit.match });
+  }
   showSkillsBuffer() {
     if (!this.currentSession) { this.toast("先打开一个会话"); return; }
     if (!this.skillsPanel) this.skillsPanel = new SkillsPanel(this);
     this.openFullBuffer(this.skillsPanel); this.skillsPanel.load();
   }
 
-  closeOverlay() { this.overlay = null; this.redraw(); }
+  closeOverlay() {
+    const previous = this.overlay;
+    previous?.dispose?.(); this.overlay = null;
+    if (previous && this.focused === previous) this.focus(this.fullBuffer ?? this.paneWidget() ?? this.chat);
+    this.redraw();
+  }
 
   openSessionPicker() {
     const w = Math.min(70, this.screen.w - 4), h = Math.min(20, this.screen.h - 4);
@@ -5496,6 +4902,7 @@ export class App {
       const entries = (res.entries ?? res.items ?? []).filter((entry) => entry.kind !== "diagnostic");
       const stats = { running: entries.filter((entry) => entry.activity === "running").length, completed: entries.filter((entry) => entry.activity === "inactive").length, total: entries.length };
       this.subagentStatsBySession.set(sessionId, stats);
+      this.notifications.onAgents(sessionId,entries);
       if (sessionId === this.currentSession) this.redraw();
     } catch {}
   }
@@ -5529,8 +4936,9 @@ export class App {
       } else if (action === "custom") {
         // Reuse the shared Ctrl+O / 新建工作区 picker (UploadPicker) in its
         // single-select mode — same UI, same navigation, one file only.
-        const dir = this.logoPath ? dirname(this.logoPath) : (this.sessions.find((s) => s.sessionId === this.currentSession)?.cwd ?? process.cwd());
+        const dir = this.logoPath ? dirname(this.logoPath) : process.cwd();
         const picker = new UploadPicker(this, {
+          source: 'local',
           startPath: dir,
           single: true,
           onPickFile: (path) => this.#applyCustomLogo(path),
@@ -5542,7 +4950,7 @@ export class App {
     const w = Math.max(1, Math.min(66, this.screen.w - 4)), ph = Math.max(1, Math.min(12, this.screen.h - 4));
     this.overlay = new Picker({
       x: Math.floor((this.screen.w - w) / 2), y: Math.floor((this.screen.h - ph) / 2),
-      w, h: ph, title: "欢迎页 logo（Ctrl+R）",
+      w, h: ph, title: `欢迎页 logo（${keyBindings().logoPicker.key}）`,
       items,
       onPick: (it) => void pick(it.action),
       onCancel: () => this.closeOverlay(),
@@ -5611,11 +5019,10 @@ export class App {
    *  handoff (the old process-restart approach leaked mouse bytes into the
    *  boot of the new instance). */
   async softReload() {
+    if (this.activePrompt || this.promptQueue.length) { this.toast('请先处理待答复的审批或问题'); return; }
     this.closeOverlay();
     this.menu = null;
     this.popup = null;
-    this.activePrompt = null;
-    this.promptQueue = [];
     for (const p of [this.workspacePanel, this.trajectoryPanel, this.settingsPanel, this.modelPanel, this.subagentPanel, this.skillsPanel, this.subagentPane, this.tasksPane]) {
       if (p?.dispose) { try { p.dispose(); } catch {} }
     }
@@ -5640,28 +5047,35 @@ export class App {
     this.toast("已重新加载会话与界面");
   }
 
-  /** /restart: restart the TUI process in the same terminal so a freshly
-   *  published build (the profile symlinks the repo) takes effect. The new
-   *  instance starts one second after this process restores the terminal —
-   *  no stray mouse/keyboard bytes leak into its boot. */
+  /** /restart: replace this process, keeping the same foreground terminal
+   *  owner. Spawning and exiting would give the terminal back to the shell. */
   async restartApp() {
-    this.toast("正在重启 TUI（加载新版本代码）…");
-    this.redraw();
-    await new Promise((r) => setTimeout(r, 250));
+    if (this.activePrompt || this.promptQueue.length || this.outbox.jobs.size || this.chat.attachments.length || this.drafts.hasAttachments()) {
+      this.toast('请先处理审批、发件箱和附件，再重启'); return;
+    }
+    this.drafts.save(this.currentSession,this.chat);
+    if (this.drafts.hasUnsavedText()) {
+      this.toast('还有未保存的草稿，已取消重启；请先处理草稿'); return;
+    }
+    if (typeof process.execve !== 'function') {
+      this.toast('当前 Node 不支持原地重启，请退出后手动启动'); return;
+    }
+    if (loadTuiConfig().restoreLayout === true && this.currentSession) storeLayout(this);
     try { this.term?.stop?.(); } catch {}
     try {
-      const { spawn } = await import("node:child_process");
-      const argv = process.argv.slice(1);
+      const argv = [process.execPath, ...process.argv.slice(1)];
       // hand the CURRENT session to the new instance so it reopens it instead
       // of minting a fresh blank session (the "strange new session" in 未分组)
       const env = { ...process.env, DSH_TUI_RESTART_HANDOFF: "1", DSH_TUI_RESUME_SESSION: this.currentSession ?? "", DSH_TUI_RESUME_SCROLL: String(this.chat?.view?.scrollY ?? 0), DSH_TUI_RESUME_FOLLOW: this.chat?.view?.follow ? "1" : "0" };
-      const child = spawn("sh", ["-c", 'sleep 1; exec "$@"', "sh", ...argv], { detached: true, stdio: "inherit", env });
-      child.unref();
+      const explicit = argv.indexOf('--session');
+      if (explicit >= 0) argv.splice(explicit,2);
+      process.execve(process.execPath,argv,env);
     } catch (e) {
+      this.term?.start?.();
+      this.screen.prev = null;
       this.toast(`重启失败: ${e.message}（请手动重启）`);
       return;
     }
-    process.exit(0);
   }
 
   /** Ctrl+E: fzf-style quick jump to a step — type to fuzzy-filter the step
@@ -5823,7 +5237,10 @@ export class App {
       case "commandPalette": this.overlay = new ControlPanel(this, { startPage: 2 }); this.redraw(); return true;
       case "modePicker": this.showModePicker(); return true;
       case "themePicker": this.showThemePicker(); return true;
-      case "logoPicker": this.showLogoPicker(); return true;
+      case "logoPicker":
+        // The welcome screen shares Ctrl+R with the focused pane's context menu.
+        if (this.focused !== this.chat || this.chat.nodes.length) return false;
+        this.showLogoPicker(); return true;
       default: return false;
     }
   }
@@ -5833,6 +5250,7 @@ export class App {
    *  so the new bindings apply immediately. */
   async editConfigFile() {
     const file = tuiConfigFile();
+    const before = privacySettings();
     const editor = process.env.EDITOR || process.env.VISUAL || "vi";
     this.toast(`在 ${editor} 中打开 ${file}…`);
     this.redraw();
@@ -5841,6 +5259,8 @@ export class App {
     try { this.spawnEditor(file, editor); } catch (e) { this.toast(`编辑器启动失败: ${e.message}`); }
     try { this.term?.start?.(); } catch {}
     reloadTuiConfig();
+    const after = privacySettings();
+    this.onPrivacyChange({ draftPolicyChanged: before.incognito !== after.incognito || before.persistDrafts !== after.persistDrafts });
     this.layout(); this.redraw();
     this.toast("配置编辑完成；快捷键已重新加载");
   }
@@ -5851,56 +5271,16 @@ export class App {
 
   showFilePicker() {
     const session = this.sessions.find((s) => s.sessionId === this.currentSession);
+    const owner = this.currentSession;
+    if (!owner) { this.toast('请等会话就绪后再选择附件'); return; }
     this.overlay = new UploadPicker(this, { startPath: session?.cwd ?? process.cwd(), onUpload: (files) => {
-      void this.#attachPickedFiles(files);
+      this.overlay = null; this.focus(this.chat.input);
+      void stageUploads(this, files, owner);
     }, onCancel: () => { this.overlay=null; this.focus(this.chat.input); this.redraw(); } });
     this.focus(this.overlay); this.redraw();
   }
 
-  /** Turn picked files into attachments. Images ride the prompt inline; every
-   *  other file is stored on the HOST through `fileUploads/upload` and carried
-   *  by its receipt — a real attachment, not a metadata-only row. When the Host
-   *  cannot store it (legacy host, unavailable surface) the entry stays
-   *  metadata-only, exactly as before, and the toast says so. */
-  async #attachPickedFiles(picked) {
-    const files = this.app?.files ?? this.files;
-    let images = 0, hosted = 0, meta = 0;
-    for (const file of picked) {
-      if (IMAGE_EXT.test(file.path)) {
-        const mediaType = MEDIA_TYPES[IMAGE_EXT.exec(file.path)[1].toLowerCase()];
-        let data = null;
-        const bytes = await files.readAll(file.path);
-        if (bytes.ok) data = bytes.value.data.toString("base64");
-        else if (!files.usable) { try { data = readFileSync(file.path, "base64"); } catch { /* reported */ } }
-        if (data === null) { this.toast(`文件读取失败: ${file.name}${bytes.error?.message ? `: ${bytes.error.message}` : ""}`); continue; }
-        const item = { id: `file-${Date.now()}-${images}`, path: file.path, local: true, name: file.name, mediaType, data, bytes: Buffer.byteLength(data, "base64") };
-        this.chat.clipboardImages.push(item);
-        this.chat.attachments.push(item);
-        images++;
-        continue;
-      }
-      const upload = await files.uploadAttachment(file.path, file.name);
-      if (upload.ok) {
-        this.chat.attachments.push({
-          id: `file-${Date.now()}-${hosted}`, path: file.path, local: true, name: upload.value.name || file.name,
-          receiptId: upload.value.receiptId, attachmentId: upload.value.attachmentId, bytes: upload.value.bytes, hosted: true,
-        });
-        hosted++;
-        continue;
-      }
-      const st = await files.stat(file.path);
-      const size = st.ok ? st.value?.bytes : files.statLocal(file.path)?.bytes;
-      this.chat.attachments.push({ id: `file-${Date.now()}-${meta}`, path: file.path, local: true, name: file.name, binary: true, bytes: size ?? null });
-      meta++;
-    }
-    this.chat.inputChanged();
-    this.redraw();
-    const parts = [];
-    if (images) parts.push(`${images} 个图片附件`);
-    if (hosted) parts.push(`${hosted} 个 Host 附件（可发送）`);
-    if (meta) parts.push(`${meta} 个仅元数据（Host 附件接口不可用）`);
-    if (parts.length) this.toast(`已添加 ${parts.join("；")}`);
-  }
+  retryUpload(item) { return retryUpload(this, item); }
 
   openImage(ref, opts = {}) {
     this.overlay = new ImagePopup({ app: this, ref, sessionId: this.currentSession, refs: opts.all, index: opts.index ?? 0, returnTo: opts.returnTo ?? null });
@@ -5926,52 +5306,7 @@ export class App {
     ];
   }
 
-  /** Draw the split-tree chrome: the focused main leaf keeps its real content
-   *  (rendered above); every OTHER leaf gets a faint placeholder cell with its
-   *  window id + short session, and the separators get border chars. */
-  #renderSplitOverlay(s) {
-    const map = this.#layoutLeaves();
-    const leaves = this.#leaves();
-    const focused = this.focusedLeaf ?? (this.focusedWindow === "list" ? this.#leafList() : this.#mainLeaves()[0]);
-    // separators: for each split node, draw the border line between a and b
-    const drawSep = (node, rect) => {
-      if (node.type === "leaf") return;
-      const border = 1;
-      if (node.dir === "right" || node.dir === "left") {
-        const total = Math.max(2, rect.w - border);
-        const aW = Math.max(1, Math.floor(total / 2));
-        const x = rect.x + aW;
-        for (let y = Math.max(0, rect.y); y < rect.y + rect.h; y++) s.put(x, y, "│", { fg: T.BORDER });
-      } else {
-        const total = Math.max(2, rect.h - border);
-        const aH = Math.max(1, Math.floor(total / 2));
-        const y = rect.y + aH;
-        for (let x = Math.max(0, rect.x); x < rect.x + rect.w; x++) s.put(x, y, "─", { fg: T.BORDER });
-      }
-      drawSep(node.a, { ...rect, ...(node.dir === "right" || node.dir === "left" ? { w: Math.max(1, Math.floor(total / 2)) } : { h: Math.max(1, Math.floor(total / 2)) }) });
-      drawSep(node.b, { ...rect, ...(node.dir === "right" || node.dir === "left" ? { x: rect.x + (node.dir === "right" ? Math.max(1, Math.floor(total / 2)) + border : 0), w: Math.max(1, total - Math.floor(total / 2)) } : { y: rect.y + (node.dir === "down" ? Math.max(1, Math.floor(total / 2)) + border : 0), h: Math.max(1, total - Math.floor(total / 2)) }) });
-    };
-    const rootRect = { x: this.sidebarVisible ? this.sidebarWidth : 0, y: 1, w: this.mainAreaRect().w, h: this.mainAreaRect().h };
-    if (leaves.length > 2) drawSep(this.winTree, rootRect);
-    // placeholders for non-focused leaves
-    let n = 1;
-    for (const leaf of leaves) {
-      if (leaf.kind === "main") {
-        const rect = map.get(leaf);
-        if (leaf === focused || !rect || rect.w < 8 || rect.h < 3) continue;
-        const label = `W${n} · ${leaf.sessionId ? leaf.sessionId.slice(0, 8) : "空白会话"} · Shift+Tab/Ctrl+←→ 切换`;
-        s.fillRect(rect.x + 1, rect.y, rect.x + rect.w - 1, rect.y + rect.h - 1, " ", { bg: T.BG });
-        s.text(rect.x + 2, rect.y + 1, truncate(label, Math.max(0, rect.w - 4)), { fg: T.FAINT, bg: T.BG });
-      }
-      n++;
-    }
-    // the focused leaf also gets a small W# marker at its top-left
-    const frect = map.get(focused);
-    if (frect && focused?.kind === "main") {
-      const idx = leaves.indexOf(focused) + 1;
-      s.text(frect.x + 1, frect.y, `W${idx}`, { fg: T.DIM, bg: T.PANEL });
-    }
-  }
+  #renderSplitOverlay(s) { this.windowViews.paint(s,this.#layoutLeaves()); }
 
   #renderTabBar(s) {
     const x = this.sidebarVisible ? this.sidebarWidth : 0;
@@ -5991,7 +5326,7 @@ export class App {
     }
     // Flow the key hint right after the tabs: it never overlaps the sidebar,
     // and clips at the right edge on narrow mains (Screen.text truncates).
-    const hint = " Shift+Tab 切标签 · Tab/Ctrl+←→ 切窗口 ";
+    const hint = this.#inInsertMode() ? "" : " Shift+Tab 切标签 · Tab/Ctrl+←→ 切窗口 ";
     s.text(tx, 0, truncate(hint, Math.max(0, x + w - tx)), { fg: T.FAINT, bg: T.PANEL });
     tx += strWidth(hint);
     if (this.currentSession == null) s.text(tx + 1, 0, "未选会话", { fg: T.FAINT, bg: T.PANEL });
@@ -6072,14 +5407,20 @@ export class App {
           [k.panes]: () => { this.closeOverlay(); this.armPrefix("p"); },
         },
       },
+      z: {
+        hint:'z · a 切换选中块 · M 折叠全部 · R 展开全部',
+        entries:{ a:()=>this.chat.onKey({type:'key',name:'char',key:' '}), M:()=>this.chat.foldAll(false), R:()=>this.chat.foldAll(true) },
+      },
       p: {
-        hint: "p · r=右 l=左 u=上 n=下 c=关窗 · Esc/2s 取消",
+        hint: "p · r/l/u/n 分屏 c 关闭 x 交换 z 最大化 s 保存 o 恢复 · Esc 取消",
         entries: {
           r: () => this.splitWindow("right"),
           l: () => this.splitWindow("left"),
           u: () => this.splitWindow("up"),
           n: () => this.splitWindow("down"),
           c: () => this.closeWindow(),
+          x: () => this.swapWindow(), z: () => this.zoomPane(),
+          s: () => this.saveLayout(), o: () => void this.restoreLayout(),
         },
       },
     };
@@ -6096,14 +5437,30 @@ export class App {
     return true;
   }
   #handlePrefixKey(ev) {
-    if (ev.type !== "key") return false;
+    if (this.searchActive || this.#inInsertMode()) return false;
+    if (ev.type==='text' && ev.text?.length===1) ev={ ...ev, type:'key', name:'char', key:ev.text.toLowerCase(), shift:ev.text!==ev.text.toLowerCase() };
+    if (ev.type !== 'key') return false;
+    const key = ev.shift && ev.key ? ev.key.toUpperCase() : ev.key;
     const pending = this.pendingPrefix;
     if (pending) {
       if (ev.name === "escape") { this.#cancelPrefix(); return true; }
-      const entry = pending.table.entries[ev.key];
-      if (entry) { pending.table; this.#cancelPrefix(); entry(ev); return true; }
-      this.#cancelPrefix("已取消 p 前缀");
+      const entry = pending.table.entries[key];
+      if (entry) { this.#cancelPrefix(); entry(ev); return true; }
+      this.#cancelPrefix(`已取消 ${pending.key} 前缀`);
       return true;
+    }
+    if (this.focused === this.chat && ev.name==='char' && !ev.ctrl && !ev.alt) {
+      if (key === ':' || ev.text === ':') { this.showCommands(); return true; }
+      const leader = loadTuiConfig().leaderKey;
+      if (!ev.shift && (leader ? key === leader : key === ' ' || key === ';')) { this.showLeader(); return true; }
+      if (key === 'z') return this.armPrefix('z');
+      if (key === '/' && !ev.shift) { this.findInConversation(); return true; }
+      if (key === '-' && this.searchReturn) { this.showAdvancedSearch(); this.searchReturn=null; return true; }
+      if (key === '-') { void this.sessionLibrary.switchPrevious(); return true; }
+      if ((key==='n'||key==='N') && this.searchQuery && this.findResults?.length) {
+        this.findIndex=wrapIndex(this.findIndex+(key==='n'?1:-1),this.findResults.length);
+        this.chat.jumpToNode(this.findResults[this.findIndex]); return true;
+      }
     }
     // Arm only from a main window, not in INSERT (list window: p = preview).
     if (ev.name === "char" && ev.key === "p" && !ev.ctrl && !ev.alt && !ev.shift
@@ -6125,6 +5482,16 @@ export class App {
 
   onEvent(ev) {
     if (ev.type === "resize") { this.resize(ev.w, ev.h); return; }
+    // SSH/PTYs may coalesce an entire chord in one read. Decode only
+    // unambiguous NORMAL sequences, never paste, IME input or dialog answers.
+    if (ev.type === 'text' && this.focused === this.chat && !this.pendingPrefix &&
+        !this.overlay && !this.menu && !this.popup && !this.searchActive && !this.splashWaiting &&
+        (/^(?:gg|z[aMR]|p[rluncxzso])$/.test(ev.text) ||
+          (/^[ ;]..$/.test(ev.text) && typeof leaderGroups(this)[ev.text[1]]?.[1]?.[ev.text[2]]?.[1] === 'function')) &&
+        (!/^[ ;]/.test(ev.text) || !loadTuiConfig().leaderKey || ev.text[0] === loadTuiConfig().leaderKey)) {
+      for (const text of ev.text) this.onEvent({type:'text',text});
+      return;
+    }
     // Retro launcher splash: every key/mouse press enters the game. Events
     // are swallowed while the blinking 按任意键提示 is on screen.
     if (this.splashWaiting) {
@@ -6189,7 +5556,7 @@ export class App {
     }
     if (this.overlay) {
       const before = this.overlay;
-      if (ev.type === "key" || ev.type === "text") this.overlay.onKey(ev);
+      if (ev.type === "key" || ev.type === "text" || ev.type === 'paste') this.overlay.onKey(ev);
       else if (ev.type === "mouse") {
         // Buffers are modal: outside clicks are swallowed, never treated as
         // implicit Escape. Every Buffer exits only through its advertised key
@@ -6227,7 +5594,28 @@ export class App {
       return;
     }
 
+    // A split awaiting creation has no target. Keep the previous draft frozen
+    // until the Host assigns an id, while still allowing focus and close.
+    const awaiting = this.lastMainLeaf && !this.lastMainLeaf.sessionId && this.focused !== this.sidebar;
+    if (awaiting && ev.type !== 'mouse' && !this.pendingPrefix && ev.key !== 'p' && ev.text !== 'p' &&
+        ev.name !== 'tab' && !(ev.ctrl && ['left','right','q','c'].includes(ev.key ?? ev.name))) {
+      this.toast('窗口会话正在创建，暂不能输入'); return;
+    }
     if (this.#handlePrefixKey(ev)) return;
+    if (ev.type === 'mouse' && ev.kind === 'press' && ev.button === 0 && ev.y === this.status.y + 1 && !awaiting) {
+      const hit = this.status.rows[1]?.right?.at(-1);
+      if (hit?.action === 'cache' && ev.x >= this.screen.w - strWidth(hit.t) && ev.x < this.screen.w) {
+        this.showCache(); return;
+      }
+    }
+    // A legacy terminal sends a literal question mark, not a Shift+/ event.
+    if (!this.searchActive && (this.focused === this.chat || this.focused === this.sidebar) &&
+        ((ev.type === 'text' && ev.text === '?') || (ev.type === 'key' && ev.key === '?' && !ev.ctrl && !ev.alt))) {
+      const help = keyBindings().help;
+      if (help.mode !== 'insert' && [help.key, help.key2].some(k => ['?', 'Shift+?', 'Shift+/'].includes(k))) {
+        this.showHelp(); return;
+      }
+    }
     // tab bar clicks (row 0 of the main area)
     if (ev.type === "mouse" && ev.kind === "press" && ev.button === 0 && ev.y === 0 && ev.x >= (this.sidebarVisible ? this.sidebarWidth : 0)) {
       if (this.#clickTab(ev.x)) { this.redraw(); return; }
@@ -6296,7 +5684,7 @@ export class App {
           const horizontal = node.dir === "right" || node.dir === "left";
           const span = horizontal ? Math.max(2, rect.w - 1) : Math.max(2, rect.h - 1);
           const pos = horizontal ? (ev.x - rect.x) : (ev.y - rect.y);
-          node.ratio = Math.min(0.8, Math.max(0.2, pos / span));
+          node.ratio = Math.min(0.8, Math.max(0.2, sd.reverse ? 1-pos/span : pos/span));
           this.layout(); this.redraw();
           return;
         }
@@ -6319,6 +5707,15 @@ export class App {
         }
         if (ev.kind === "release" && ev.button === 0) { this.draggingDivider = false; this.redraw(); return; }
       }
+      if (this.winTree && !ev.motion) {
+        for (const [leaf,r] of this.#layoutLeaves().panes) {
+          if (leaf===this.lastMainLeaf || ev.x<r.x || ev.y<r.y || ev.x>=r.x+r.w || ev.y>=r.y+r.h) continue;
+          if (ev.kind === 'press' && ev.button === 0) this.#focusLeaf(leaf);
+          if (ev.kind === 'wheel-up' || ev.kind === 'wheel-down') this.windowViews.scroll(leaf,ev.kind === 'wheel-up' ? 3 : -3);
+          return;
+        }
+      }
+      if (awaiting && ev.x >= (this.sidebarVisible ? this.sidebarWidth : 0)) return;
       // Pure mouse motion must never change focus/mode (vim-style: INSERT is
       // keyboard-only). It reaches just the already-focused widget (drag select).
       if (ev.motion) {
@@ -6357,7 +5754,7 @@ export class App {
     // key-only router; nesting this branch below `ev.type === "key"` made image
     // paste permanently unreachable.
     if (ev.type === "paste" && this.focused === this.chat.input) {
-      if (!this.chat.pasteClipboardImage()) this.chat.input.onKey(ev);
+      if (!this.chat.pasteClipboardImage(ev)) this.chat.input.onKey(ev);
       this.redraw();
       return;
     }
@@ -6372,10 +5769,9 @@ export class App {
           // Esc closes the open / command candidate bar first, then exits
           // insert — Esc is the ONLY way out of insert mode.
           if (this.chat.input.cmdOpen) { this.chat.input.cmdOpen = false; this.redraw(); return; }
-          // Esc only exits editing. Cancellation is an explicit Ctrl+C action,
-          // so ordinary Vim muscle memory cannot accidentally stop a long turn.
+          // Esc only exits editing. A second, NORMAL-mode Esc may cancel.
           this.focus(this.chat);
-          this.toast(this.chat.running ? "已退出输入；Ctrl+C 可中断当前回合" : "已退出输入（i 重新进入）");
+          this.toast(this.chat.running ? "已退出输入；NORMAL 下 Esc 可中断当前回合" : "已退出输入（i 重新进入）");
         } else if (inputShell?.id === "insertFilePicker") {
           this.showFilePicker();
         } else if (inputShell?.id === "pasteImage") {
@@ -6421,6 +5817,9 @@ export class App {
       if (ev.name === "escape") {
         // Esc in NORMAL mode interrupts a running turn (one press, regardless
         // of focus); otherwise it steps back toward the chat view.
+        if (this.focused === this.chat && (this.searchQuery || this.chat.cursorMode !== 'block' || this.chat.selStart != null)) {
+          this.chat.onKey(ev); this.redraw(); return;
+        }
         if (this.#interruptIfRunning()) return;
         if (this.focused === this.sidebar) { this.setFocusedWindow("main"); this.focus(this.chat); this.redraw(); }
         else if (this.mainTab !== "chat") this.setTab("chat");
@@ -6466,7 +5865,8 @@ export class App {
   startSearch() {
     this.searchSeq++;
     this.searchActive = true;
-    this.searchInput.history = searchHistory();
+    this.searchInput.manageHistory = true;
+    this.searchInput.history = searchHistory(this.drafts.workspace(this.currentSession));
     this.searchInput.histIdx = -1;
     this.searchInput.setValue("");
     this.searchState = { phase: "input", query: "", rows: [], selected: 0, collapsed: new Set(), typeFold: new Set(), preview: [], previewScroll: 0, loading: false, hasMore: false, fallback: false, fallbackError: null, sort: "relevance", helpVisible: false, helpScroll: 0 };
@@ -6585,8 +5985,8 @@ export class App {
     const state = this.searchState;
     const query = this.searchInput.value.trim();
     if (!state || !query || state.loading) { if (!query) this.toast("请输入搜索内容"); return; }
-    rememberSearchQuery(query); // best-effort history; search itself must never depend on config writes
-    this.searchInput.history = searchHistory(); this.searchInput.histIdx = -1;
+    rememberSearchQuery(query, this.drafts.workspace(this.currentSession));
+    this.searchInput.history = searchHistory(this.drafts.workspace(this.currentSession)); this.searchInput.histIdx = -1;
     state.loading = true; state.error = null; state.fallback = false; state.fallbackError = null; state.progress = { done: 0, total: 0, label: "" }; state.phase = "results"; state.query = query; state.rows = []; state.preview = []; state.selected = 0; this.searchClick = null; this.focus(this); this.redraw();
     const seq = ++this.searchSeq;
     const lower = query.toLowerCase();
@@ -6802,29 +6202,38 @@ export class App {
   async #jumpSearchResult(row) {
     if (!row?.session) return;
     const sessionId = row.session.sessionId;
-    const query = this.searchState?.query ?? "";
+    const query = row.query ?? this.searchState?.query ?? "";
     const jumpSeq = ++this.searchSeq;
     this.searchActive = false; this.searchState = null;
     await this.openSession(sessionId);
     // The user may have started another search while the session was loading.
     // Never let this stale jump steal its focus or apply an old highlight.
-    if (jumpSeq !== this.searchSeq || this.searchActive) return;
+    if (jumpSeq !== this.searchSeq || this.searchActive || this.currentSession !== sessionId) return;
     this.setMode("chat"); this.focus(this.chat);
     if (row.kind === "match" && row.match.approximate) {
       this.toast("Host 找到该会话，但在解析预算内未定位到精确正文；已打开会话尾部");
     } else if (row.kind === "match" && row.match.nodeIdx >= 0) {
       const targetSeq = row.match.seq;
-      let index = targetSeq == null ? row.match.nodeIdx : this.chat.nodes.findIndex((node) => node.firstSeq <= targetSeq && node.lastSeq >= targetSeq);
+      const findIndex = () => {
+        const byId = this.chat.nodes.findIndex(node => row.match.callId ?
+          node.blocks?.some(b => b.callId === row.match.callId) : (row.match.messageId && node.id === row.match.messageId));
+        if (byId >= 0) return byId;
+        if (targetSeq == null && (row.match.callId || row.match.messageId)) return -1;
+        return targetSeq == null ? row.match.nodeIdx : this.chat.nodes.findIndex(node => node.firstSeq <= targetSeq && node.lastSeq >= targetSeq);
+      };
+      let index = findIndex();
       // Search may have resolved up to forty 80-message pages; use the same
       // page size and budget while opening the target conversation.
       for (let i = 0; index < 0 && this.chat.hasMore && i < 40; i++) {
         await this.chat.loadOlder(null, 80);
-        if (jumpSeq !== this.searchSeq || this.searchActive) return;
-        index = this.chat.nodes.findIndex((node) => node.firstSeq <= targetSeq && node.lastSeq >= targetSeq);
+        if (jumpSeq !== this.searchSeq || this.searchActive || this.currentSession !== sessionId) return;
+        index = findIndex();
       }
       if (index >= 0) {
         this.chat.jumpToNode(index);
-        const block = this.chat.blockItems.findIndex((item) => item.nodeIdx === index && (row.match.blockIdx == null || item.blockIdx === row.match.blockIdx) && (row.match.kind !== "code" || item.kind === "code"));
+        const tool = row.match.callId ? this.chat.nodes[index].blocks?.findIndex(b => b.callId === row.match.callId) : -1;
+        const blockIdx = tool >= 0 ? tool : row.match.blockIdx;
+        const block = this.chat.blockItems.findIndex((item) => item.nodeIdx === index && (blockIdx == null || item.blockIdx === blockIdx) && (row.match.kind !== "code" || item.kind === "code"));
         if (block >= 0) {
           const item = this.chat.blockItems[block]; this.chat.blockSel = block; this.chat.cursorMode = "block"; this.chat.cursor = { line: item.headerLine, col: 0 }; this.chat.view.scrollY = Math.max(0, item.headerLine - 2);
           this.searchQuery = query || null;
@@ -7019,7 +6428,8 @@ export class App {
     for (let i = 0; i < available; i++) {
       const index = scroll + i, row = state.rows[index]; if (!row) break;
       const selected = index === state.selected, folded = state.collapsed.has(row.key);
-      const style = { fg: selected ? T.SELFG : row.kind === "match" ? K.TXT : K.DIM, bg: selected ? T.MENUSEL : -1, attrs: selected ? 1 : 0 };
+      const style = { fg: selected ? T.SELFG : row.kind === "match" ? K.TXT : K.DIM, bg: selected ? T.MENUSEL : T.BG, attrs: selected ? 1 : 0 };
+      if (selected) s.fillRect(1, y + i, split - 1, y + i, ' ', { bg: T.MENUSEL });
       if (row.kind === "workspace") s.text(1, y + i, truncate(`${folded ? "▸" : "▾"} ${row.group.title}`, split - 2), style);
       else if (row.kind === "session") s.text(1, y + i, truncate(`  ${folded ? "▸" : "▾"} ${row.session.title} (${row.session.matches.length})`, split - 2), style);
       else {
@@ -7120,6 +6530,7 @@ export class App {
             drawBootSplash(this.screen, { diffuse: 1, wordAlpha: 1, blink: this.splashBlink });
             this.term?.output?.write?.(this.screen.render() + "\x1b[?25l");
           }
+          this.timer = setTimeout(tick, 33);
           return;
         }
         if (this.dirty) {
@@ -7136,14 +6547,17 @@ export class App {
           this.dirty = true;
         }
       } catch (e) {
-        this.log("render error (kept running):", e);
+        if (!privacySettings().incognito) this.log("render error (kept running):", e?.name ?? 'error');
         // stderr is invisible under the alt screen — record the stack where
         // it can be read, then flush whatever composed before the throw so
         // the terminal never sits frozen on the previous frame.
         try {
-          const dir = process.env.DSH_HOME ?? join(process.env.HOME ?? ".", ".dsh");
-          mkdirSync(dir, { recursive: true });
-          appendFileSync(join(dir, "tui-error.log"), `${new Date().toISOString()} ${e?.stack ?? e}\n`);
+          if (!privacySettings().incognito) {
+            const dir = process.env.DSH_HOME ?? join(process.env.HOME ?? ".", ".dsh");
+            mkdirSync(dir, { recursive: true });
+            const frames = String(e?.stack ?? '').split('\n').filter(line=>/^\s+at /.test(line)).slice(0,20);
+            appendFileSync(join(dir, 'tui-error.log'), `${new Date().toISOString()} render\n${frames.join('\n')}\n`, {mode:0o600});
+          }
         } catch {}
         try { this.term?.output?.write?.(this.screen.render()); } catch {}
         this.dirty = true;
@@ -7193,6 +6607,7 @@ export class App {
     }
     if (this.searchActive && this.searchState) {
       this.#renderSearchBuffer(s);
+      if (this.popup) this.popup.render(s);
       this.term.output.write(s.render() + "\x1b[?25l");
       return;
     }
@@ -7201,11 +6616,10 @@ export class App {
     if (this.fullBuffer) {
       this.fullBuffer.relayout(0, 0, s.w, s.h);
       this.fullBuffer.render(s);
-      if (this.popup) this.popup.render(s);
       if (this.menu) this.menu.render(s);
       if (this.overlay) this.overlay.render(s);
-      if (this.sidebar.preview.open) this.#renderPreviewCard(s);
       this.#renderToast(s);
+      if (this.popup) this.popup.render(s);
       this.term.output.write(s.render() + "\x1b[?25l");
       return;
     }
@@ -7220,7 +6634,7 @@ export class App {
     if (modePanel) {
       // The active pane occupies exactly the chat-area rect; ensure it is
       // relaid there (it may have diverged after the last resize).
-      const r = this.mainAreaRect();
+      const r = this.#activeRect();
       if (modePanel.relayout) modePanel.relayout(r.x, r.y, r.w, r.h);
       modePanel.render(s);
     } else this.chat.render(s);
@@ -7242,24 +6656,29 @@ export class App {
     row0.left.push({ t: editing ? " INSERT " : " NORMAL ", fg: editing ? T.OK : T.FAINT, bg: T.STATUSBG, bold: editing });
     // Ctrl+Space (command panel) earns the prime spot right after the mode
     // badge — the shortcut every session needs to discover first.
-    row0.left.push({ t: " Ctrl+Space 面板 ", fg: T.DIM, bg: T.STATUSBG });
+    const panelKey = keyBindings().panel.key;
+    row0.left.push({ t: editing ? " Esc 返回 " : ` ${panelKey} 面板 `, fg: T.DIM, bg: T.STATUSBG });
     if (this.pendingPrefix) row0.left.push({ t: ` ${this.pendingPrefix.table.hint} `, fg: 0x000000, bg: T.WARN, bold: true });
+    if (this.notifications.unread) row0.left.push({t:` ✦${this.notifications.unread} `,fg:T.WARN,bg:T.STATUSBG});
     // Left badge: the session's permission/mode (e.g. "工作区写入/创造模式"),
     // which is far more meaningful than a static "工作区" label.
     const perm = this.projections.permissions?.currentValue;
     const preset = this.sessions.find((s) => s.sessionId === this.currentSession)?.agentPreset;
     const badge = perm && preset ? `${permName(perm)}/${modeName(preset)}`
-      : perm ? permName(perm) : preset ? modeName(preset) : "未选会话";
+      : perm ? permName(perm) : preset ? modeName(preset) : cur ? "模式未指定" : "未选会话";
     row0.left.push({ t: ` ${badge} `, fg: T.SELFG, bg: T.ACCENT, bold: true });
     const rawGoal = this.goalData?.goal ?? this.goalData;
     if (rawGoal && !["complete", "completed", "cleared"].includes(rawGoal.phase)) {
       row0.left.push({ t: ` 🎯 ${truncate(rawGoal.objective ?? "目标", 14)} · Ctrl+G `, fg: 0x000000, bg: T.WARN, bold: true });
     }
-    const winTag = this.winTree ? `W${(this.splitLeaves().indexOf(this.focusedLeaf) + 1) || 1} · ` : "";
+    const winTag = this.winTree ? `W${this.#mainLeaves().indexOf(this.lastMainLeaf) + 1} · ` : "";
     const titleSeg = winTag + truncate((winTag ? t : t || "（未选择会话）"), 40);
     if (this.sidebarVisible) row0.left.push({ t: " " + titleSeg + " ", fg: T.TXT, bg: T.STATUSBG });
     else row0.left.push({ t: " " + titleSeg + " ", fg: T.TXT, bg: T.STATUSBG });
     if (cur?.running) row0.left.push({ t: " ●运行 ", fg: T.OK, bg: T.STATUSBG });
+    const jobs = [...this.outbox.jobs.values()];
+    const pending = jobs.find(j => j.state === 'failed') ?? jobs[0];
+    if (pending) row0.left.unshift({ t: ` ${jobLabel(pending)} ×${jobs.length} /outbox `, fg: T.SELFG, bg: pending.state === 'failed' ? T.ERR : T.ACCENT });
     // session elapsed/start: effective time (model+tool work, not wall clock)
     // right after the session name; start = the earliest event time loaded
     {
@@ -7277,54 +6696,11 @@ export class App {
       ? `${m.provider}/${m.model}${m.reasoningEffort ? `@${m.reasoningEffort}` : ""}`
       : `${this.provider}/${this.model}`;
     row0.right.push({ t: ` ${modelLabel} `, fg: T.DIM, bg: T.STATUSBG });
-    if (this.connState === "disconnected") row0.right.push({ t: " ⚠离线 ", fg: T.SELFG, bg: T.ERR, bold: true });
-    else if (this.connState === "degraded" || this.connState === "connecting") row0.right.push({ t: " ⚠部分离线 ", fg: T.SELFG, bg: T.WARN, bold: true });
+    const online = this.connState === 'connected';
+    row0.right.push({ t: ` ${connectionLabel(this)} `, fg: online ? T.OK : T.SELFG, bg: online ? T.STATUSBG : ['auth-failed','disconnected'].includes(this.connState) ? T.ERR : T.WARN, bold: !online });
     rows.push(row0);
     // ── row 1: usage (context meter + tokens) ──
-    const row1 = { left: [], right: [] };
-    const ctx = this.projections.contextPressure;
-    if (ctx && ctx.contextWindow) {
-      const pct = Math.round(100 * ctx.pressureTokens / ctx.contextWindow);
-      const color = pct > 90 ? T.ERR : pct > 60 ? T.WARN : T.OK;
-      const meter = bars(Array(10).fill(ctx.pressureTokens / ctx.contextWindow), 10);
-      row1.left.push({ t: " " + meter + " ", fg: color, bg: T.STATUSBG });
-      row1.left.push({ t: ` ctx ${pct}% ${fmtTokens(ctx.pressureTokens)}/${fmtTokens(ctx.contextWindow)} `, fg: color, bg: T.STATUSBG });
-    }
-    const tu = this.projections.tokenUsage ?? this.tokenUsage;
-    if (tu) {
-      const out = tu.outputTokens ?? 0;
-      const cacheRead = tu.cacheReadTokens ?? 0;
-      const cache = cacheRead + (tu.cacheWriteTokens ?? 0);
-      const uncached = tu.uncachedInputTokens ?? 0;
-      const total = out + cache + uncached;
-      row1.right.push({ t: ` 入 ${fmtTokens(uncached)} `, fg: T.DIM, bg: T.STATUSBG });
-      row1.right.push({ t: ` 出 ${fmtTokens(out)} `, fg: T.OK, bg: T.STATUSBG });
-      row1.right.push({ t: ` 缓存 ${fmtTokens(cache)} `, fg: T.ACCENT, bg: T.STATUSBG });
-      const hit = total > 0 ? Math.round(100 * cacheRead / total) : 0;
-      row1.right.push({ t: ` 命中${hit}% `, fg: T.FAINT, bg: T.STATUSBG });
-      row1.right.push({ t: ` 共 ${fmtTokens(total)} `, fg: T.BOLD, bg: T.STATUSBG, bold: true });
-    }
-    // full working directory
-    const cwd = this.currentSession ? (this.sessions.find((x) => x.sessionId === this.currentSession)?.cwd) : process.cwd();
-    if (cwd) row1.left.push({ t: ` ${cwd} `, fg: T.FAINT, bg: T.STATUSBG });
-    // live clock after the working directory (ticks once per second)
-    row1.left.push({ t: ` ${fmtClock(Date.now())} `, fg: T.DIM, bg: T.STATUSBG });
-    const stats = this.projections.sessionStats;
-    if (stats) {
-      if (stats.steps) row1.right.push({ t: ` ⚙${stats.steps}步 `, fg: T.FAINT, bg: T.STATUSBG });
-      if (stats.turns) row1.right.push({ t: ` ${stats.turns}回合 `, fg: T.FAINT, bg: T.STATUSBG });
-      if (stats.ttftMs && stats.ttftSteps) row1.right.push({ t: ` 首响${Math.round(stats.ttftMs / stats.ttftSteps)}ms `, fg: T.FAINT, bg: T.STATUSBG });
-      if (stats.decodeMs && stats.decodeTokens) row1.right.push({ t: ` 解码${Math.round(1000 * stats.decodeTokens / stats.decodeMs)}tok/s `, fg: T.FAINT, bg: T.STATUSBG });
-    }
-    rows.push(row1);
-    // frozen-view indicator: N lines of new content arrived below
-    {
-      const c = this.chat;
-      const below = c.lines.length - 1 - (c.view.scrollY + c.view.h);
-      if (!c.view.follow && below > 0) {
-        row1.left.push({ t: ` ↓${below} 条新内容 · G 跟随 `, fg: T.SELFG, bg: T.ACCENT, bold: true });
-      }
-    }
+    rows.push(usageStatus(this, s.w));
     // ── row 2: background jobs — one summary line, always present so its
     //    appearance/disappearance never reflows the layout ──
     {
@@ -7354,23 +6730,21 @@ export class App {
         t: ` ${subStats.completed}已完成 `,
         fg: subStats.completed > 0 ? T.OK : T.FAINT, bg: T.STATUSBG,
       });
-      // Ctrl+J belongs beside the two activity summaries it opens, not alone
-      // at the far-right edge (especially once the queue badge also appears).
-      row2.left.push({ t: " 任务/子代理 · Ctrl+Space ", fg: T.DIM, bg: T.STATUSBG });
+      if (!editing && s.w >= 90) row2.left.push({ t: ` 任务/子代理 · ${panelKey} `, fg: T.DIM, bg: T.STATUSBG });
       if (sub) row2.left.push({
         t: ` ◇ ${truncate(sub.label ?? sub.mode ?? "子代理", 20)} `,
         fg: subStats.running > 0 ? T.WARN : subStats.completed > 0 ? T.OK : T.FAINT, bg: T.STATUSBG,
       });
-      if(this.queueItems.length)row2.left.push({t:` 排队${this.queueItems.length}条 · Ctrl+Space→任务 查看 `,fg:0x000000,bg:T.WARN,bold:true});
+      if(this.queueItems.length)row2.left.push({t:` 排队${this.queueItems.length}条${editing ? '' : ` · ${panelKey}→任务 查看`} `,fg:0x000000,bg:T.WARN,bold:true});
       rows.push(row2);
     }
     this.status.rows = rows;
     this.status.render(s);
 
-    if (this.popup) this.popup.render(s);
     if (this.menu) this.menu.render(s);
     if (this.overlay) this.overlay.render(s);
     this.#renderToast(s);
+    if (this.popup) this.popup.render(s);
     if (this.renameInput && this.popup) this.renameInput.render(s);
 
     const out = s.render();
@@ -7380,7 +6754,7 @@ export class App {
     }
     // Native terminal caret: a blinking vertical bar (text-editor style) at
     // the focused input's cursor cell; hidden everywhere else.
-    const cell = this.focused?.cursorCell;
+    const cell = this.popup || this.overlay ? null : this.focused?.cursorCell;
     // Graphics must be placed before restoring the text caret; Kitty placement
     // uses the current cursor as its top-left anchor.
     if (cell) tail = tail + `\x1b[?25h\x1b[${cell.y + 1};${cell.x + 1}H`;
@@ -7411,7 +6785,7 @@ export class App {
       }
       if (p.lines.length > rows) s.text(x + w - 4, y + h - 1, `…${p.lines.length - rows} 更多`, { fg: T.FAINT, bg: T.PANEL });
     }
-    s.text(x + 2, y + h - 1, "↑↓ 随选区更新 · Tab 关闭", { fg: T.FAINT, bg: T.PANEL });
+    s.text(x + 2, y + h - 1, "↑↓ 随选区更新 · p 关闭", { fg: T.FAINT, bg: T.PANEL });
   }
 
   #renderToast(s) {
@@ -7432,6 +6806,12 @@ export class App {
   }
 
   stop() {
+    if (loadTuiConfig().restoreLayout === true && this.currentSession) storeLayout(this);
+    this.overlay?.dispose?.(); this.fullBuffer?.cancel?.(); this.fullBuffer?.dispose?.();
+    this.endWorkspaceFollow?.();
+    this.notifications.dispose();
+    this.drafts.save(this.currentSession, this.chat);
+    this.drafts.release();
     if (this.pollTimer) clearTimeout(this.pollTimer);
     if (this.timer) clearTimeout(this.timer);
     this.pollTimer = this.timer = null;

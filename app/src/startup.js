@@ -3,6 +3,9 @@
 // --help text, then provides the immutable values as the tuiStartup service.
 import { Command } from "commander";
 import { parseCmdline } from "@deepseek-ai/dsh-cmdline";
+import { mkdtempSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 /** Stable Cordis plugin name. */
 export const name = "tui-startup";
@@ -19,14 +22,15 @@ function tuiCommand() {
     .option("--host <host>", "API bind host (default 127.0.0.1)")
     .option("--port <port>", "API listen port; 0 lets the OS pick a free port (default 0)")
     .option("--session <id>", "open this session on start")
+    .option("--local-workspace", "allow local Git and editor access to the attached Host workspace")
+    .option("--incognito", "do not persist local input history and drafts")
     .option("--cwd <path>", "working directory for sessions created from the TUI")
-    .option("--attach <url-or-port>", "attach to a RUNNING host instead of booting one (coexists with the web UI; e.g. --attach 3080)")
-    .option("--token <token>", "host launch token for --attach (0.1.5 fences /api; also DSH_TUI_TOKEN)")
+    .option("--attach <url-or-port>", "use an existing Host for sessions; the local profile must still be compatible")
+    .option("--token <token>", "Host token for --attach (prefer DSH_TUI_TOKEN to keep it out of shell history)")
     .addHelpText("after", `
 Examples:
   dsh --profile dsh-neotui                          open the TUI on its own host
   dsh --profile dsh-neotui --attach 3080            attach to the web UI's host (side-by-side debugging)
-  dsh --profile dsh-neotui --attach 3080 --token <t>  attach with the host's printed launch token
   dsh --profile dsh-neotui --session <id>           resume one session
   dsh --profile dsh-neotui --cwd ~/work             default directory for new sessions
 `);
@@ -36,18 +40,20 @@ export function apply(ctx) {
   const program = tuiCommand();
   program.action(() => {
     const options = program.opts();
-    if (options.port !== undefined && !/^\d+$/.test(options.port)) {
-      program.error(`error: --port must be a number, got ${JSON.stringify(options.port)}`);
+    if (options.port !== undefined && (!/^\d+$/.test(options.port) || Number(options.port)>65535)) {
+      program.error('error: --port must be an integer in 0..65535');
     }
-    if (options.host === "0.0.0.0") {
-      program.error("error: --host 0.0.0.0 is intentionally not supported: the TUI host exposes remote code execution; use 127.0.0.1");
+    if (options.host && !['localhost','127.0.0.1','::1'].includes(options.host)) {
+      program.error('error: --host must use loopback; use 127.0.0.1 with an SSH tunnel');
     }
     ctx.provide(TUI_STARTUP_SERVICE, {
+      localWorkspace: options.localWorkspace === true,
+      incognito: options.incognito === true,
       ...(options.host !== undefined ? { host: options.host } : {}),
       ...(options.port !== undefined ? { port: Number(options.port) } : {}),
       ...(options.session !== undefined ? { session: options.session } : {}),
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      ...(options.attach !== undefined ? { attach: options.attach } : {}),
+      ...(options.attach ? { attach: options.attach, attachHome: mkdtempSync(join(tmpdir(),'dsh-neotui-attach-')) } : {}),
       ...(options.token !== undefined ? { token: options.token } : {}),
     });
   });

@@ -1,10 +1,11 @@
 {
   "name": "dsh-neotui-app",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "dsh-neotui bundle: keyboard-first terminal surface over dsh-base with embedded API access",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.3.0-rc.2"
   },
   "exports": {
     ".": "./src/index.js",
@@ -21,11 +22,14 @@
       "patch": "./cordis.patch.yml"
     }
   },
+  "scripts": {
+    "prepublishOnly": "node ../scripts/release.mjs guard"
+  },
   "dependencies": {
-    "@deepseek-ai/cordis": "*",
-    "@deepseek-ai/dsh-cmdline": "*",
-    "commander": "*",
-    "dsh-neotui": "0.5.0"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-cmdline": "0.3.0-rc.2",
+    "commander": "~15.1.0",
+    "dsh-neotui": "0.6.0"
   },
   "license": "MIT"
 }

@@ -1,9 +1,11 @@
 // config.js — TUI-local config (display name/prefix etc.), persisted as JSON
 // next to the theme file: $DSH_HOME/tui-config.json (or XDG config dir).
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { unlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { userInfo } from "node:os";
 import { DEFAULT_KEYBINDINGS, normalizeKeyBinding, validateKeySpec } from "./keybindings.js";
+import { readObject, writeObject, withLocalLock } from "./privacy-store.js";
 
 export { DEFAULT_KEYBINDINGS };
 
@@ -21,7 +23,7 @@ export function loadTuiConfig() {
   if (cache.file === file && cache.data && now - cache.at < 1000) return cache.data;
   let data;
   try {
-    data = JSON.parse(readFileSync(file, "utf8"));
+    data = readObject(file);
   } catch {
     data = {};
   }
@@ -29,18 +31,21 @@ export function loadTuiConfig() {
   return data;
 }
 
+// Always merge with the on-disk version, not the one-second display cache.
+function updateConfig(change) {
+  const file = tuiConfigFile();
+  return withLocalLock(file, () => {
+    const cfg = change(readObject(file));
+    if (!cfg) return false;
+    writeObject(file, cfg);
+    reloadTuiConfig();
+    return true;
+  });
+}
+
 /** Merge a patch into the TUI config and write it back. Returns success. */
 export function saveTuiConfig(patch) {
-  const file = tuiConfigFile();
-  const cfg = { ...loadTuiConfig(), ...patch };
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
-    cache = { file, data: cfg, at: Date.now() };
-    return true;
-  } catch {
-    return false;
-  }
+  return updateConfig((cfg) => ({ ...cfg, ...patch }));
 }
 
 let OS_USERNAME = null;
@@ -61,19 +66,14 @@ export function userName() {
     || "user";
 }
 
-/** "edabchann > " style prefix for the user's own messages. */
+/** "user > " style prefix for the user's own messages. */
 export function userPrefix() {
   return `${userName()} > `;
 }
 
-/** Fold defaults (settings → 默认展开/折叠): think/tool blocks and the
- *  todo list, with the shipped defaults when nothing is configured. */
 export function busyEnter() {
   return loadTuiConfig().busyEnter === "steer" ? "steer" : "queue";
 }
-
-/** Persist the newest 20 unique cross-session search queries (oldest→newest). */
-
 
 /** 前缀键字符表（leader/面板首屏与窗格子表共用）。可在 tui-config.json 的
  *  prefixKeys 段覆盖单键（如 { "rewind": "R" }）；非法字符回退默认。 */
@@ -90,31 +90,148 @@ export function prefixKeys() {
   return out;
 }
 
-/** Last ~50 user prompts typed into the chat input (persisted, deduped). */
-export function promptHistory() {
-  const raw = loadTuiConfig().promptHistory;
-  return Array.isArray(raw) ? raw.filter((x) => typeof x === "string") : [];
+const privacyDefaults = {
+  promptHistory: true, searchHistory: true, perWorkspace: false,
+  incognito: false, persistDrafts: false,
+};
+
+function effectivePrivacy(cfg) {
+  const settings = { ...privacyDefaults };
+  for (const key of Object.keys(settings)) {
+    if (typeof cfg.privacy?.[key] === "boolean") settings[key] = cfg.privacy[key];
+  }
+  if (process.env.DSH_TUI_INCOGNITO === "1") settings.incognito = true;
+  return settings;
 }
 
-export function rememberPrompt(text) {
-  const t = String(text ?? "").trim();
-  if (!t) return promptHistory();
-  const next = [t, ...promptHistory().filter((x) => x !== t)].slice(0, 50);
-  saveTuiConfig({ promptHistory: next });
-  return next;
+export function privacySettings() {
+  try { return effectivePrivacy(readObject(tuiConfigFile())); }
+  catch { return { ...privacyDefaults, incognito: true }; }
 }
 
-export function searchHistory() {
-  const raw = loadTuiConfig().searchHistory;
+export function savePrivacySettings(patch) {
+  if (!patch || !Object.entries(patch).every(([k, v]) => Object.hasOwn(privacyDefaults, k) && typeof v === "boolean")) return false;
+  return updateConfig((cfg) => ({ ...cfg, privacy: { ...cfg.privacy, ...patch } }));
+}
+
+// Never import shared history into a workspace, nor expose local paths as keys.
+function historyScope(cfg, workspace, create = false) {
+  if (!effectivePrivacy(cfg).perWorkspace) return cfg;
+  const id = createHash("sha256").update(workspace || process.cwd()).digest("hex");
+  if (create) {
+    cfg.workspaceHistory ??= {};
+    cfg.workspaceHistory[id] ??= {};
+  }
+  return cfg.workspaceHistory?.[id];
+}
+
+function historyItems(scope, key) {
+  const raw = scope?.[key];
   if (!Array.isArray(raw)) return [];
-  return raw.filter((query) => typeof query === "string" && query.trim()).map((query) => query.trim()).slice(-20);
+  const items = raw.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim());
+  return key === "promptHistory" ? items.slice(0, 50) : items.slice(-20);
 }
-export function rememberSearchQuery(query) {
-  query = String(query ?? "").trim();
-  if (!query) return false;
-  const next = searchHistory().filter((item) => item !== query);
-  next.push(query);
-  return saveTuiConfig({ searchHistory: next.slice(-20) });
+
+function readHistory(key, workspace) {
+  try {
+    const cfg = readObject(tuiConfigFile());
+    const settings = effectivePrivacy(cfg);
+    if (settings.incognito || !settings[key]) return [];
+    return historyItems(historyScope(cfg, workspace), key);
+  } catch { return []; }
+}
+
+function remember(key, text, workspace) {
+  const value = String(text ?? "").trim();
+  if (!value || process.env.DSH_TUI_INCOGNITO === "1") return null;
+  let next;
+  const saved = updateConfig((cfg) => {
+    const settings = effectivePrivacy(cfg);
+    if (settings.incognito || !settings[key]) return null;
+    const scope = historyScope(cfg, workspace, true);
+    const previous = historyItems(scope, key).filter((item) => item !== value);
+    next = key === "promptHistory" ? [value, ...previous].slice(0, 50) : [...previous, value].slice(-20);
+    scope[key] = next;
+    return cfg;
+  });
+  return saved ? next : null;
+}
+
+// Prompt picker is newest-first; the search Input walks backwards from the end.
+export function promptHistory(workspace) { return readHistory("promptHistory", workspace); }
+export function rememberPrompt(text, workspace) {
+  return remember("promptHistory", text, workspace) ?? promptHistory(workspace);
+}
+export function searchHistory(workspace) { return readHistory("searchHistory", workspace); }
+export function rememberSearchQuery(query, workspace) {
+  return !!remember("searchHistory", query, workspace);
+}
+
+const localKinds = new Set(["drafts", "layout", "sessions"]);
+function stateFile(kind) { return join(dirname(tuiConfigFile()), `tui-${kind}.json`); }
+function allowed(kind, settings) {
+  return localKinds.has(kind) && !settings.incognito && (kind !== "drafts" || settings.persistDrafts);
+}
+
+/** Pass null as key for the complete snapshot. Drafts are text only, opt-in. */
+export function loadLocalState(kind, key, fallback = null) {
+  if (!allowed(kind, privacySettings())) return fallback;
+  try {
+    const values = readObject(stateFile(kind));
+    if (kind === "drafts") {
+      for (const k of Object.keys(values)) if (typeof values[k] !== "string") delete values[k];
+    }
+    if (key === null) return values;
+    return Object.hasOwn(values, key) ? values[key] : fallback;
+  } catch { return fallback; }
+}
+
+/** A synchronous updater receives the latest value (or null) under the lock.
+ *  Return null to delete, undefined to abort. Never use keys as file paths. */
+export function saveLocalState(kind, key, value) {
+  if (typeof key !== "string" || !key || !allowed(kind, privacySettings())) return false;
+  return withLocalLock(tuiConfigFile(), () => {
+    if (!allowed(kind, privacySettings())) return false;
+    const file = stateFile(kind);
+    const values = readObject(file);
+    const next = typeof value === "function" ? value(Object.hasOwn(values, key) ? values[key] : null) : value;
+    if (next === undefined || typeof next?.then === "function") return false;
+    if (next === null || (kind === "drafts" && next === "")) {
+      if (!Object.hasOwn(values, key)) return true;
+      delete values[key];
+      writeObject(file, values);
+    } else {
+      if (kind === "drafts" && typeof next !== "string") return false;
+      writeObject(file, { ...values, [key]: next });
+    }
+    return true;
+  });
+}
+
+/** Explicit erasure is allowed even with recording disabled. When workspace
+ *  is omitted, include inactive scopes; session drafts have no workspace key. */
+export function clearHistory(kind = "all", workspace) {
+  if (!["all", "prompt", "search", "drafts"].includes(kind)) return false;
+  if (kind === "drafts" && workspace !== undefined) return false;
+  return withLocalLock(tuiConfigFile(), () => {
+    if (kind !== "drafts") {
+      const file = tuiConfigFile();
+      const cfg = readObject(file);
+      const scopes = workspace === undefined ? [cfg, ...Object.values(cfg.workspaceHistory ?? {})] : [historyScope(cfg, workspace)];
+      for (const scope of scopes) {
+        if (kind !== "search") delete scope?.promptHistory;
+        if (kind !== "prompt") delete scope?.searchHistory;
+      }
+      if (kind === "all" && workspace === undefined) delete cfg.workspaceHistory;
+      writeObject(file, cfg);
+      reloadTuiConfig();
+    }
+    if (workspace === undefined && (kind === "all" || kind === "drafts")) {
+      try { unlinkSync(stateFile("drafts")); }
+      catch (e) { if (e.code !== "ENOENT") throw e; }
+    }
+    return true;
+  });
 }
 
 /** Pre-registry one-slot defaults that would silently kill the new two-slot
@@ -169,15 +286,20 @@ export function setKeyBinding(id, value) {
   const normalized = normalizeKeyBinding(value);
   if (!normalized.key || !validateKeySpec(normalized.key).ok) return false;
   if (normalized.key2 && !validateKeySpec(normalized.key2).ok) return false;
-  const all = { ...(loadTuiConfig().keyBindings ?? {}) };
-  all[id] = normalized;
-  return saveTuiConfig({ keyBindings: all });
+  return updateConfig((cfg) => ({ ...cfg, keyBindings: { ...cfg.keyBindings, [id]: normalized } }));
 }
-export function resetKeyBinding(id) { const all = { ...(loadTuiConfig().keyBindings ?? {}) }; delete all[id]; return saveTuiConfig({ keyBindings: all }); }
+export function resetKeyBinding(id) {
+  return updateConfig((cfg) => {
+    delete cfg.keyBindings?.[id];
+    return cfg;
+  });
+}
 
 /** Drop the 1s read cache so an external editor's changes apply immediately. */
 export function reloadTuiConfig() { cache = { file: null, data: null, at: 0 }; }
 
+/** Fold defaults (settings → 默认展开/折叠): think/tool blocks and the
+ *  todo list, with the shipped defaults when nothing is configured. */
 export function foldDefaults() {
   const fd = loadTuiConfig().foldDefaults ?? {};
   return {

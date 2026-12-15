@@ -1,20 +1,21 @@
 // REAL pipeline test: pty + ANSI diff + SGR mouse bytes → term.js → App.
 // Measures whether the block that visually sits at a screen row is the block
 // a real mouse click at that row toggles.
-import { fork } from "node:child_process";
 import { spawn } from "node:child_process";
-import { openSync, writeSync, closeSync } from "node:fs";
+import { dirname } from 'node:path';
 import { setTimeout as sleep } from "node:timers/promises";
 
 const ROWS = 44, COLS = 118;
-// spawn a pty via `script` (util-linux) — gives us a master fd
-const master = "/tmp/tui-pty-master";
-const slave = "/tmp/tui-pty-slave";
-const child = spawn("script", ["-qefc", `node /home/edabchann/dsh/tui/bin/dsh-tui.js --attach http://127.0.0.1:3080`, slave], {
+// util-linux script forwards the PTY over stdio; don't save a transcript.
+const port = process.env.DSH_TUI_TEST_PORT;
+if (!/^\d{1,5}$/.test(port) || +port < 1 || +port > 65535) {
+  throw new Error('Set DSH_TUI_TEST_PORT to an isolated test Host port. This manual test records the screen.');
+}
+const child = spawn("script", ["-qefc", `node bin/dsh-tui.js --attach ${port}`, '/dev/null'], {
+  cwd: dirname(import.meta.dirname),
   stdio: ["pipe", "pipe", "pipe"],
   env: { ...process.env, TERM: "xterm-256color", DSH_TUI_NO_KITTY: "1" },
 });
-const fd = openSync(master, "r+");
 child.stderr.on("data", (d) => process.stderr.write(d));
 
 // ---- minimal ANSI grid emulator ----
@@ -54,20 +55,9 @@ class Grid {
   row(y) { return this.g[y].join("").replace(/\s+$/, ""); }
 }
 
-const out = [];
-let grid = new Grid(ROWS, COLS);
-const drain = async (ms) => {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    await sleep(50);
-    try {
-      const b = readFd(fd);
-      if (b.length) { out.push(b); grid.feed(b); }
-    } catch {}
-  }
-};
-import { readSync } from "node:fs";
-function readFd(f) { const b = Buffer.alloc(65536); let n = 0; try { n = readSync(f, b, 0, b.length, null); } catch { return Buffer.alloc(0); } return b.subarray(0, n); }
+const grid = new Grid(ROWS, COLS);
+child.stdout.on('data', b => grid.feed(b));
+const drain = sleep;
 
 await drain(9000); // boot + attach
 // find a tool header in the chat area
@@ -83,7 +73,7 @@ const hdr = findHeader();
 if (!hdr) { console.log("NO TOOL HEADER FOUND — session may be quiet"); child.kill(); process.exit(0); }
 console.log("click target: row", hdr.y, JSON.stringify(hdr.text));
 // real SGR mouse press+release at that row
-const sgr = (btn, x, y, final) => writeSync(fd, `\x1b[<${btn};${x};${y}${final}`);
+const sgr = (btn, x, y, final) => child.stdin.write(`\x1b[<${btn};${x};${y}${final}`);
 sgr(0, 40, hdr.y + 1, "M");
 await drain(400);
 sgr(0, 40, hdr.y + 1, "m");

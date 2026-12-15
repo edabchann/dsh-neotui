@@ -1,7 +1,7 @@
 # The dsh-neotui-app bundle patch: the terminal surface over the dsh-base layer.
 #
 # --attach mode (coexists with a running web UI): the local host plane is
-# disabled below and these disk-backed rows redirect to a throwaway directory,
+# isolated below and these disk-backed rows redirect to a throwaway directory,
 # so the attached process never touches the shared $DSH_HOME storage while the
 # TUI speaks to the already-running host.
 
@@ -10,32 +10,29 @@
 - id: session-persistence-jsonl
   inject: [tuiStartup]
   config:
-    root: !!js (ctx.tuiStartup.attach && (process.env.TMPDIR ?? '/tmp') + '/dsh-neotui-attach/sessions' || dshHomePath('sessions'))
+    root: !!js (ctx.tuiStartup.attach && ctx.tuiStartup.attachHome + '/sessions' || dshHomePath('sessions'))
 
 - id: settings
   inject: [tuiStartup]
   config:
-    path: !!js (ctx.tuiStartup.attach && (process.env.TMPDIR ?? '/tmp') + '/dsh-neotui-attach/settings.yaml' || dshHomePath('settings.yaml'))
+    path: !!js (ctx.tuiStartup.attach && ctx.tuiStartup.attachHome + '/settings.yaml' || dshHomePath('settings.yaml'))
 
 - id: credentials
   inject: [tuiStartup]
   config:
-    path: !!js (ctx.tuiStartup.attach && (process.env.TMPDIR ?? '/tmp') + '/dsh-neotui-attach/.credentials.yaml' || dshHomePath('.credentials.yaml'))
+    path: !!js (ctx.tuiStartup.attach && ctx.tuiStartup.attachHome + '/.credentials.yaml' || dshHomePath('.credentials.yaml'))
 
 # 0.1.2: the base layer owns the storage stack; attach isolation is a bare
 # id-addressed override (a patch row REPLACES the targeted row's whole config).
 - id: storage-json
   inject: [tuiStartup]
   config:
-    root: !!js (ctx.tuiStartup.attach && (process.env.TMPDIR ?? '/tmp') + '/dsh-neotui-attach/storages' || dshHomePath('storages'))
+    root: !!js (ctx.tuiStartup.attach && ctx.tuiStartup.attachHome + '/storages' || dshHomePath('storages'))
 
-# The dsh-neotui-app bundle patch: the terminal surface over the dsh-base layer.
-# Applied after dsh-base's insert; rows here add the API surface the TUI
-# client speaks (HTTP unary + WS frame streams) plus the two tui rows.
-#
-# The base layer deliberately keeps the agent plane (tools, skills, goal,
-# plan, compaction, subagents) enabled: the TUI is single-session and
-# composes its agent process-wide.
+# DSH 0.3 splits the Host controllers from the Remote event assembly.
+- id: typert-loader
+  config:
+    packages: ['@deepseek-ai/dsh-file-reference']
 
 - insert:
     # Ordinary provider for the parsed TUI flags (--host/--port/--session/--cwd).
@@ -52,18 +49,33 @@
         host: !!js ctx.tuiStartup.host ?? '127.0.0.1'
         port: !!js ctx.tuiStartup.port ?? 0
 
-    # 0.1.2: the unary/WS API surface (former dsh-host-apiproxy) is owned by
-    # the connection row's node half (gateway bound under /api).
+    - id: authentication-token
+      name: '@deepseek-ai/dsh-host-authentication-token'
+    - id: session-controller
+      name: '@deepseek-ai/dsh-api-session-controller'
+    - id: job-controller
+      name: '@deepseek-ai/dsh-api-job-controller'
+    - id: workspace-controller
+      name: '@deepseek-ai/dsh-api-workspace-controller'
+    - id: workspace-files
+      name: '@deepseek-ai/dsh-api-workspace-files'
+    - id: file-reference-local
+      name: '@deepseek-ai/dsh-file-reference-local'
+    - id: file-upload
+      name: '@deepseek-ai/dsh-client-file-upload'
+    - id: settings-controller
+      name: '@deepseek-ai/dsh-api-settings-controller'
+    - id: subagent-model-selection-settings
+      name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
     - id: api-remotes
       name: '@deepseek-ai/dsh-api-remotes'
 
     # The API gateway requires a directory picker (host-side chooser service).
     - id: directory-picker
-      name: '@deepseek-ai/dsh-host-directory-picker-auto'
+      name: '@deepseek-ai/dsh-host-directory-picker-browse'
 
     # Owns both ends of the transport: node half binds the gateway to the
-    # webserver under /api (plus the events.mux/events.host WebSocket
-    # downlinks); the TUI client speaks the same wire protocol.
+    # webserver under /api (including the remote.mux WebSocket).
     - id: connection
       name: '@deepseek-ai/dsh-client-connection'
       inject: [tuiStartup]

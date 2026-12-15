@@ -12,6 +12,7 @@ import { fmtDuration, strWidth, pad, graphemeWidth, graphemes } from "../src/tex
 import { renderMd, wrapSegs } from "../src/md.js";
 import { Input, List, Popup } from "../src/widgets.js";
 import { Screen } from "../src/screen.js";
+import { PresetPanel } from "../src/panels.js";
 import { T } from "../src/theme.js";
 import { keyBindings, setKeyBinding, resetKeyBinding, tuiConfigFile, searchHistory, rememberSearchQuery } from "../src/config.js";
 import { matchKeyPart, matchKeyBinding, bindingMatchFor, describeSpec, validateKeySpec, KEYBINDING_ORDER } from "../src/keybindings.js";
@@ -610,6 +611,39 @@ test("new-session and open-session reject missing Host session IDs without async
   assert.equal(app.sessionEpoch, epoch); assert.match(String(app.toastMsg), /缺少会话 ID/);
 });
 
+test("0.3 preset inspection does not offer or dispatch removed actions", async () => {
+  const app = headlessApp();
+  const calls = [];
+  app.api.current = true;
+  app.api.call = async (method) => {
+    calls.push(method);
+    return method === "agentPreset.list" ? { presets: [{ id: "standard" }] } : { content: "example" };
+  };
+  const panel = new PresetPanel(app);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(panel.lines[1][0].t, /只读/);
+  assert.doesNotMatch(panel.lines[0][0].t, /复制|打开目录|删除/);
+  for (const key of ["c", "o", "x"]) panel.onKey({ type: "key", name: "char", key });
+  assert.deepEqual(calls, ["agentPreset.list", "agentPreset.read"]);
+});
+
+test("explicit --session does not create a draft or reconnect the operator socket", async t => {
+  const app = headlessApp(), calls = [];
+  t.after(() => clearTimeout(app.pollTimer));
+  app.api.current = app.api.connected = true;
+  app.api.refreshMux = () => calls.push("refreshMux");
+  app.api.call = async method => {
+    calls.push(method);
+    if (method === "session.list") return { items: [{ sessionId: "selected" }] };
+    if (method === "session.history") return { events: [] };
+    return {};
+  };
+  await app.init({ resume: "selected" });
+  assert.equal(app.currentSession, "selected");
+  assert.ok(!calls.includes("session.create"));
+  assert.ok(!calls.includes("refreshMux"));
+});
+
 test("a /restart handoff resumes the session instead of minting a new one", async () => {
   const saved = process.env.DSH_TUI_RESUME_SESSION;
   process.env.DSH_TUI_RESUME_SESSION = "s-resume";
@@ -1083,13 +1117,15 @@ test("ModelPanel: CC Switch-style form adds a provider, saves, and scans models"
   assert.ok(panel.formItems.some((it) => it.kind === "choice" && it.key === "defaultInput.text"), "provider text modality toggle present");
   assert.ok(panel.formItems.some((it) => it.kind === "choice" && it.key === "defaultInput.image"), "provider image modality toggle present");
   assert.equal(fieldIdx("默认 Agent 思考强度"), -1, "agent-default-model controls hidden when the namespace is not exposed");
-  assert.deepEqual(apiItem.completions, ["openai-completions", "openai-responses", "anthropic-messages"], "all protocol choices offered");
-  assert.ok(apiItem.cycle?.length >= 3, "tab-cycle options present");
+  assert.deepEqual(apiItem.completions, ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"], "all protocol choices offered");
+  assert.ok(apiItem.cycle?.length >= 4, "tab-cycle options present");
   panel.formIdx = fieldIdx("协议 api");
   panel.onKey({ type: "key", name: "tab" });
   assert.equal(panel.providers["new-provider"].api, "openai-responses", "Tab cycles to the next protocol");
   panel.onKey({ type: "key", name: "tab" });
   assert.equal(panel.providers["new-provider"].api, "anthropic-messages", "Tab cycles again");
+  panel.onKey({ type: "key", name: "tab" });
+  assert.equal(panel.providers["new-provider"].api, "google-generative-ai", "Gemini is available");
   panel.onKey({ type: "key", name: "tab" });
   assert.equal(panel.providers["new-provider"].api, "openai-completions", "Tab wraps around");
   // the apiKeyEnv text field is gone: the API 密钥 row shows a status dot and
@@ -1101,6 +1137,12 @@ test("ModelPanel: CC Switch-style form adds a provider, saves, and scans models"
   // edit fields through the standalone centered edit buffer
   for (const [label, value] of [["显示名", "My GW"], ["baseURL", "https://gw/v1"], ["协议 api", "anthropic-messages"]]) {
     panel.formIdx = fieldIdx(label);
+    if (label === 'baseURL') {
+      panel.onKey({ type: 'key', name: 'enter' });
+      app.overlay.input.setValue('https://gw');
+      app.overlay.onKey({ type: 'key', name: 'enter' });
+      assert.equal(panel.providers['new-provider'].baseURL, 'https://gw');
+    }
     panel.onKey({ type: "key", name: "enter" });
     const popup = app.overlay;
     assert.ok(popup?.input, `edit popup opened for ${label}`);
@@ -1109,15 +1151,20 @@ test("ModelPanel: CC Switch-style form adds a provider, saves, and scans models"
     // extends it instead of wiping it
     const before = popup.input.value;
     popup.input.onKey({ type: "key", name: "end" });
-    popup.input.onKey({ type: "text", text: "-x" });
+    popup.input.onKey({ type: "text", text: label === "baseURL" ? "/x" : "-x" });
     popup.onKey({ type: "key", name: "enter" });
     assert.equal(app.overlay, null, "popup closed after commit");
     const key = label === "显示名" ? "displayName" : label === "baseURL" ? "baseURL" : "api";
     if (label === "协议 api") assert.equal(panel.providers["new-provider"].api, before, "unsupported protocol is rejected");
-    else assert.equal(panel.providers["new-provider"][key], before + "-x", `${label} modified in place`);
+    else assert.equal(panel.providers["new-provider"][key], before + (label === "baseURL" ? "/x" : "-x"), `${label} modified in place`);
     // reset the field for the value we actually want
     panel.providers["new-provider"][key] = value;
   }
+  panel.formIdx = fieldIdx("baseURL");
+  panel.onKey({ type: "key", name: "enter" });
+  app.overlay.input.setValue("https://gw/v1?api_key=secret");
+  app.overlay.onKey({ type: "key", name: "enter" });
+  assert.equal(panel.providers["new-provider"].baseURL, "https://gw/v1", "URL with query credentials is rejected");
   assert.equal(panel.providers["new-provider"].displayName, "My GW");
   assert.equal(panel.providers["new-provider"].baseURL, "https://gw/v1");
   assert.equal(panel.providers["new-provider"].api, "anthropic-messages");
@@ -1819,6 +1866,7 @@ test("non-image files become real Host attachments, with metadata-only as the fa
 
   // A host without the upload surface (or a legacy one): metadata-only row.
   const app = headlessApp();
+  app.currentSession = app.chat.sessionId = 'legacy';
   app.showFilePicker();
   app.overlay.onUpload([{ path, name: "notes.txt", kind: "text" }]);
   await tick();
@@ -2734,6 +2782,83 @@ test("ModelPanel: model capability controls preserve inheritance and valid custo
   assert.equal(Object.hasOwn(panel.providers.gw.models[0], "input"), false, "input capability can return to catalog inheritance");
 });
 
+test('ModelPanel: cache options persist typed provider fields, preserve siblings and restore inheritance', async () => {
+  const app = fakeApp(); app.screen = { w: 130, h: 35 };
+  const calls = [];
+  const base = { api: 'openai-completions', cacheRetention: 'short', compat: { promptCacheKeyMode: 'disabled' } };
+  const user = { compat: { supportsReasoningEffort: false } };
+  app.api.call = async (method, payload) => {
+    if (method === 'settings.describe') return { writable: true, namespaces: [{ ns: 'llm-pi-ai', revision: 7,
+      user: { providers: { gw: structuredClone(user) } }, base: { providers: { gw: base } },
+      value: { providers: { gw: { ...base, compat: { ...base.compat, ...user.compat } } } } }] };
+    if (method === 'settings.mutate') { calls.push(structuredClone(payload)); return { revision: 8 }; }
+    return {};
+  };
+  const panel = new ModelPanel(app); await panel.load();
+  const press = name => panel.onKey({ type: 'key', name });
+  press('enter');
+  const cycle = (key, name = 'tab') => {
+    panel.formIdx = panel.formItems.findIndex(it => it.key === key);
+    assert.notEqual(panel.formIdx, -1, key); press(name);
+  };
+  const save = async () => {
+    panel.formIdx = panel.formItems.findIndex(it => it.label.includes('保存配置'));
+    press('enter'); await new Promise(resolve => setImmediate(resolve));
+  };
+  const field = key => panel.formItems.find(it => it.key === key);
+  const mode = 'compat.promptCacheKeyMode', ttl = 'compat.supportsLongCacheRetention';
+  assert.equal(field(mode).value, '继承 (disabled)');
+  assert.deepEqual(panel.providers.gw, user);
+  cycle('cacheRetention'); cycle('cacheRetention', 'enter');
+  cycle(mode, 'enter'); cycle(mode); cycle(ttl); cycle(ttl);
+  await save();
+  assert.deepEqual(calls[0], { ns: 'llm-pi-ai', expectedRevision: 7, ops: [
+    { op: 'set', path: ['providers', 'gw', 'compat'], value: { ...user.compat, promptCacheKeyMode: 'enabled', supportsLongCacheRetention: false } },
+    { op: 'set', path: ['providers', 'gw', 'cacheRetention'], value: 'long' },
+  ] });
+  cycle('cacheRetention'); assert.match(field(mode).note, /不生效/);
+  cycle('cacheRetention'); cycle(mode); cycle(mode); cycle(ttl);
+  assert.equal(field('cacheRetention').value, '继承 (short)');
+  assert.equal(field(mode).value, '继承 (disabled)');
+  assert.deepEqual(panel.providers.gw, user);
+  await save();
+  assert.deepEqual(calls[1].ops, [
+    { op: 'set', path: ['providers', 'gw', 'compat'], value: user.compat },
+    { op: 'unset', path: ['providers', 'gw', 'cacheRetention'] },
+  ]);
+});
+
+test('ModelPanel: cache options respect Host schemas, read-only settings and protocol changes', async () => {
+  const app = fakeApp(); app.screen = { w: 130, h: 35 };
+  const schema = { uid: 1, refs: { 1: { dict: { providers: 2 } }, 2: { type: 'dict', inner: 3 },
+    3: { dict: { cacheRetention: 4, compat: 5 } }, 5: { dict: { supportsLongCacheRetention: 6 } } } };
+  const gateway = { api: 'openai-completions', compat: { promptCacheKeyMode: 'enabled', supportsLongCacheRetention: true, cacheControlFormat: 'anthropic' } };
+  app.api.call = async method => method === 'settings.describe' ? { writable: false, namespaces: [
+    { ns: 'llm-pi-ai', schema, value: { providers: { gw: structuredClone(gateway) } } },
+  ] } : {};
+  const panel = new ModelPanel(app); await panel.load();
+  const press = name => panel.onKey({ type: 'key', name });
+  const has = key => panel.formItems.some(it => it.key === key);
+  press('enter');
+  assert.equal(has('compat.promptCacheKeyMode'), false);
+  assert.equal(has('compat.supportsLongCacheRetention'), true);
+  panel.formIdx = panel.formItems.findIndex(it => it.key === 'cacheRetention');
+  assert.ok(panel.formIdx >= 0); press('enter'); press('tab');
+  assert.deepEqual(panel.providers.gw, gateway);
+  panel.writable = true;
+  Object.assign(schema.refs[5].dict, { promptCacheKeyMode: 7, cacheControlFormat: 8, supportsCacheControlOnTools: 9 });
+  panel.formIdx = panel.formItems.findIndex(it => it.key === 'api'); press('tab');
+  assert.equal(panel.providers.gw.api, 'openai-responses');
+  assert.equal(has('compat.cacheControlFormat'), false);
+  assert.equal(has('compat.promptCacheKeyMode'), true);
+  assert.deepEqual(panel.providers.gw.compat, { promptCacheKeyMode: 'enabled', supportsLongCacheRetention: true });
+  press('tab');
+  assert.equal(panel.providers.gw.api, 'anthropic-messages');
+  assert.equal(has('compat.promptCacheKeyMode'), false);
+  assert.equal(has('compat.supportsCacheControlOnTools'), true);
+  assert.deepEqual(panel.providers.gw.compat, { supportsLongCacheRetention: true });
+});
+
 test("ModelPanel: non-completions protocols remove incompatible reasoning switches", async () => {
   const app = fakeApp();
   app.screen = { w: 100, h: 30 };
@@ -2795,6 +2920,47 @@ test("ModelPanel: reload preserves dirty drafts and read-only namespaces reject 
   assert.ok(!app.overlay, "read-only edit does not open an editor");
   assert.equal(ro.providers.a.displayName, "A");
   assert.match(app.toastMsg, /只读/);
+});
+
+test('ModelPanel paints continuous pane and row backgrounds across focus, scroll and resize', async () => {
+  const original = themeName();
+  try {
+    for (const theme of ['dark', 'light']) {
+      setTheme(theme);
+      const app = fakeApp();
+      const screen = app.screen = new Screen(140, 34);
+      const providers = { alpha: { displayName: '示例 A', models: [{ id: '短模型' }] }, beta: { displayName: 'B' } };
+      app.api.call = async method => method === 'settings.describe'
+        ? { namespaces: [{ ns: 'llm-pi-ai', revision: 1, value: { providers } }], writable: true } : {};
+      const panel = new ModelPanel(app);
+      panel.relayout(3, 2, 131, 30);
+      await panel.load();
+      const { listView: list, formView: form } = panel;
+      const draw = (listBg, selectedLine = null) => {
+        panel.render(screen);
+        for (let y = panel.y; y < panel.y + panel.h; y++) {
+          const row = screen.cells[y];
+          const left = y === list.y + panel.sel - list.scrollY ? listBg : T.BG2;
+          const right = selectedLine != null && y === form.y + selectedLine - form.scrollY ? T.MENUSEL : T.BG;
+          assert.ok(row.slice(list.x, list.x + list.w).every(c => c.bg === left), `${theme} provider row ${y}`);
+          assert.equal(row[form.x - 1].ch, '│');
+          assert.ok(row.slice(form.x, form.x + form.w).every(c => c.bg === right), `${theme} form row ${y}`);
+        }
+      };
+      const key = name => panel.onKey({ type: 'key', name });
+      draw(T.SELBG);
+      key('right'); draw(T.PANEL, 0);
+      key('down'); draw(T.PANEL, 1);
+      panel.relayout(3, 2, 72, 8);
+      for (let i = 0; i < 8; i++) key('down');
+      assert.ok(form.scrollY > 0);
+      draw(T.PANEL, panel.formClickMap.findIndex(t => t?.type === 'item' && t.index === panel.formIdx));
+      key('left'); draw(T.SELBG);
+      key('up'); key('enter');
+      assert.ok(panel.addMode);
+      draw(T.PANEL, panel.formClickMap.findIndex(t => t?.type === 'add'));
+    }
+  } finally { setTheme(original); }
 });
 
 test("ModelPanel navigation: ↑/↓ move within the focused region, →/← switch focus", async () => {
@@ -2861,7 +3027,7 @@ test("ModelPanel: the api protocol popup autocompletes and tab-selects every can
   panel.onKey({ type: "key", name: "enter" });
   let popup = app.overlay;
   assert.ok(popup?.input, "autocomplete popup opened");
-  assert.deepEqual(popup.completions, ["openai-completions", "openai-responses", "anthropic-messages"]);
+  assert.deepEqual(popup.completions, ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]);
   const hintText = popup.lines.map((l) => (Array.isArray(l) ? l.map((g) => g.t).join("") : String(l))).join("\n");
   assert.ok(hintText.includes("候选协议"), "all possible options listed as hints");
   assert.ok(hintText.includes("✓openai-completions"), "current value marked in the hint line");
@@ -2870,6 +3036,8 @@ test("ModelPanel: the api protocol popup autocompletes and tab-selects every can
   assert.equal(popup.input.value, "openai-responses", "popup Tab selected the next protocol");
   popup.onKey({ type: "key", name: "tab" });
   assert.equal(popup.input.value, "anthropic-messages", "popup Tab cycles further");
+  popup.onKey({ type: "key", name: "tab" });
+  assert.equal(popup.input.value, "google-generative-ai", "Gemini is available in the popup");
   popup.onKey({ type: "key", name: "tab" });
   assert.equal(popup.input.value, "openai-completions", "popup Tab wraps around");
   // a typed prefix completes on Tab (自动补全)
@@ -3532,6 +3700,23 @@ test("a tool result with a mismatched callId still lands via the fallback", () =
   const text = chat.lines.map((l) => l.map((g) => g.t).join("")).join("\n");
   assert.ok(text.includes("已完成,耗时 3秒"), `timing shown (${text.slice(0, 200)})`);
   assert.ok(!text.includes("失败"), "no false failure label");
+});
+
+test('footer counts only prompt tokens in cache hit rate, including writes but not output', () => {
+  const app = headlessApp();
+  const footer = usage => {
+    app.projections.tokenUsage = usage;
+    app.renderFrame();
+    return app.status.rows[1].right.map(s => s.t).join('');
+  };
+  const text = footer({ cacheReadTokens: 60, cacheWriteTokens: 10, uncachedInputTokens: 30, outputTokens: 100 });
+  assert.match(text, /命中60%/); assert.match(text, /共 200/);
+  assert.match(footer({ outputTokens: 100 }), /命中—/);
+  assert.match(text, /入 100 .*缓存读 60 .*缓存写 10/);
+  assert.match(footer({ uncachedInputTokens: 100 }), /命中—/);
+  assert.match(footer({ uncachedInputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 }), /命中0%/);
+  const legacy = footer({ inputTokens: 50, cacheReadTokens: 25, cacheWriteTokens: 10, outputTokens: 20 });
+  assert.match(legacy, /命中50%/); assert.match(legacy, /共 70/);
 });
 
 test("footer shows effective session time, start time, and a live clock", () => {
@@ -4751,8 +4936,7 @@ test("@-mention completes paths and attaches non-image files on send", async () 
   // sending attaches the file content as a bounded text block
   let sent = null;
   app.api.call = async (method, payload) => { if (method === "session.prompt") { sent = payload; return {}; } return { items: [] }; };
-  chat.send("读 @notes.txt");
-  await new Promise((r) => setTimeout(r, 5));
+  await chat.send("读 @notes.txt");
   const textParts = (sent?.content ?? []).filter((p) => p.type === "text").map((p) => p.text).join("\n");
   assert.ok(textParts.includes("要点内容"), "file content attached");
   assert.ok(textParts.includes("@notes.txt"), "token reference kept");
@@ -5259,6 +5443,51 @@ test("installed version helpers expose usable package versions", () => {
   assert.match(TUI_VERSION, versionPattern);
 });
 
+test('standalone version follows PATH even with another DSH installed above the checkout', () => {
+  const calls = [];
+  const current = installedDshVersion((cmd, args) => {
+    calls.push([cmd, args]);
+    return { status: 0, stdout: 'v0.3.0-rc.2\n' };
+  });
+  assert.deepEqual(calls, [['dsh', ['--version']]]);
+  assert.equal(current, '0.3.0-rc.2');
+  assert.equal(installedDshVersion(() => ({ status: 1, stdout: '1.0.0' })), 'unknown');
+  assert.equal(installedDshVersion(() => ({ status: 0, stdout: 'warning\n1.0.0' })), 'unknown');
+});
+
+test('Host releases outrank local CLI and wire versions for both display and updates', async () => {
+  const make = embeddedVersion => new App({ screen: new Screen(130, 46), term: { output: { write() {} } },
+    api: {}, embeddedVersion, versionFetcher: async () => '0.3.0-rc.2' });
+  const noLocal = () => assert.fail('must not run the local CLI');
+  const embedded = make('0.3.0-rc.2');
+  embedded.resolveDshVersion({ protocol: '0.3' }, noLocal);
+  assert.equal(embedded.dshVersion, '0.3.0-rc.2');
+  const remote = make();
+  remote.resolveDshVersion({ version: '0.2.2-rc.5' }, noLocal);
+  await remote.checkUpdates('dsh');
+  assert.equal(remote.versionChecks.dsh.state, 'update');
+  const local = make();
+  local.resolveDshVersion({ protocol: '0.1.5' }, () => '0.3.0-rc.2');
+  await local.checkUpdates('dsh');
+  assert.equal(local.versionChecks.dsh.state, 'current');
+  for (const [app, label] of [[remote, 'Host v0.2.2-rc.5'], [local, '本机 CLI v0.3.0-rc.2']]) {
+    app.currentSession = app.chat.sessionId = 'blank';
+    app.sessions = [{ sessionId: 'blank', blank: true }];
+    app.layout(); app.chat.render(app.screen);
+    assert.ok(app.screen.cells.some(row => row.map(c => c.ch).join('').includes(label)), label);
+  }
+});
+
+test('an unknown DSH version cannot produce an update offer', async () => {
+  const app = headlessApp();
+  app.resolveDshVersion({ version: '0.3' }, () => 'unknown');
+  const seen = [];
+  app.versionFetcher = async name => { seen.push(name); return TUI_VERSION; };
+  await app.checkUpdates();
+  assert.deepEqual(seen, ['dsh-neotui']);
+  assert.equal(app.versionChecks.dsh.state, 'idle');
+});
+
 test("welcome update checks compare both npm packages without blocking", async () => {
   const seen = [];
   const screen = new Screen(100, 30), term = { output: { write() {} } };
@@ -5640,9 +5869,13 @@ test("split divider drag resizes the ratio (mouse, clamped)", () => {
   app.onEvent({ type: "key", name: "char", key: "r", ctrl: false, alt: false, shift: false });
   const inner = app.winTree?.b; // split(m1, m2) inside the root split(list, …)
   assert.equal(inner?.type, "split", "two main windows under the root");
-  // the INNER divider (m1 | m2) sits at x = 96 + half of 64 = 128
-  app.onEvent({ type: "mouse", kind: "press", button: 0, x: 128, y: 10 });
-  app.onEvent({ type: "mouse", kind: "drag", button: 0, x: 140, y: 10 });
+  // The list owns sidebarWidth exactly once. Hit the actual painted separator
+  // rather than a phantom second half of the main area.
+  const divider = app.sidebarWidth + Math.round((screen.w - app.sidebarWidth - 1) / 2);
+  app.renderFrame();
+  assert.equal(screen.prev[10][divider].ch, '│');
+  app.onEvent({ type: "mouse", kind: "press", button: 0, x: divider, y: 10 });
+  app.onEvent({ type: "mouse", kind: "drag", button: 0, x: divider + 15, y: 10 });
   assert.ok(inner.ratio > 0.55, `drag moved the ratio: ${inner.ratio}`);
   app.onEvent({ type: "mouse", kind: "drag", button: 0, x: 500, y: 10 });
   assert.ok(inner.ratio <= 0.8, "ratio clamped to 0.8");

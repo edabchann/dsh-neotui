@@ -1,5 +1,5 @@
 // screen.js — Cell-grid framebuffer with ANSI diff rendering.
-import { wcwidth, graphemes, graphemeWidth } from "./text.js";
+import { wcwidth, graphemes, graphemeWidth, truncate } from "./text.js";
 
 export const ATTR = { BOLD: 1, DIM: 2, ITALIC: 4, UNDERLINE: 8, REVERSE: 16, STRIKE: 32 };
 
@@ -106,6 +106,7 @@ export class Screen {
   }
 
   box(x0, y0, x1, y1, style = {}, title = "") {
+    if (x1 < x0 || y1 < y0) return;
     const { fg, bg = -1 } = style;
     const s = { fg, bg };
     for (let x = x0; x <= x1; x++) {
@@ -118,7 +119,7 @@ export class Screen {
     }
     this.put(x0, y0, "╭", s); this.put(x1, y0, "╮", s);
     this.put(x0, y1, "╰", s); this.put(x1, y1, "╯", s);
-    if (title) this.text(x0 + 2, y0, " " + title + " ", s);
+    if (title) this.text(x0 + 2, y0, truncate(` ${title} `, x1 - x0 - 2), s);
   }
 
   hline(x0, x1, y, ch = "─", style = {}) {
@@ -200,8 +201,10 @@ export class Screen {
         if (!dirty) { x++; continue; }
         out.push(`\x1b[${y + 1};${x + 1}H`);
         ensureStyle(c.fg, c.bg, c.attrs);
-        ensureLink(c.link);
-        out.push(c.ch === "" ? " " : c.ch);
+        // Only Screen may emit terminal controls. Host-provided text (even
+        // combining cells) and OSC 8 targets must never introduce more.
+        ensureLink(c.link && !/[\x00-\x1f\x7f-\x9f]/.test(c.link) ? c.link : '');
+        out.push(c.ch === '' ? ' ' : c.ch.replace(/[\x00-\x1f\x7f-\x9f]/g,''));
         if (c.wide) x += 2; else x++;
       }
     }
