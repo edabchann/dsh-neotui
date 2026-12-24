@@ -29,6 +29,21 @@ function harness(bytes, kitty = false, opts = {}) {
 
 console.log("term.js decoder tests:");
 
+{
+  const input = new PassThrough(), writes = [];
+  const output = { isTTY: true, write(text) { writes.push(String(text)); return true; } };
+  const term = track(new Term({ input, output }));
+  term.start();
+  const original = output.write;
+  let repaints = 0;
+  term.repairAfterNoise(output, () => { repaints++; output.write("FULL-REPAINT"); });
+  output.write("delayed diagnostic\n");
+  await new Promise((resolve) => setImmediate(resolve));
+  check("same-TTY diagnostics are preserved and followed by one repaint", [repaints, writes.includes("delayed diagnostic\n"), writes.includes("FULL-REPAINT")], [1, true, true]);
+  term.stop(); activeTerms.delete(term);
+  check("stop restores the original terminal writer", output.write === original, true);
+}
+
 // Accessibility switches keep keyboard input intact while avoiding optional
 // terminal graphics and mouse protocols.
 {

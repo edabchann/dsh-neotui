@@ -1,6 +1,6 @@
 {
   "name": "dsh-neotui-app",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "dsh-neotui bundle: keyboard-first terminal surface over dsh-base with embedded API access",
   "type": "module",
   "engines": {
@@ -29,7 +29,7 @@
     "@deepseek-ai/cordis": "~4.2.0 || ~4.2.2-alpha.3",
     "@deepseek-ai/dsh-cmdline": "^0.3.0-rc.2 || ^0.4.0-alpha.1",
     "commander": "~15.1.0",
-    "dsh-neotui": "0.7.2"
+    "dsh-neotui": "0.7.3"
   },
   "license": "MIT"
 }

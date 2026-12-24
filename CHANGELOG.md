@@ -1,10 +1,17 @@
 # Changelog
 
+## 0.7.3 — 预发布版（2026-12-24）
+
+- 终端自愈：同一 TTY 上的进程内 `stderr` 输出会保留，并在其后合并一次完整重绘，避免破坏备用屏幕；空闲时每 10 秒自检并重绘一次，修复其他进程留下的终端残留。新增 `Ctrl+Shift+R` 强制完整重绘。
+- 中断确认：NORMAL 模式第一次 `Esc` 只弹出 2.5 秒的「确认中断」浮层，再次按 `Esc` 才请求取消当前回合；其他按键、会话切换、回合开始或结束、打开面板都会取消确认。VISUAL、搜索等选择模式仍优先处理 `Esc`。
+- 回归测试覆盖终端噪声重绘、确认浮层的会话隔离、过期丢弃和窄屏布局。
+- 以 npm `pre` 频道与 GitHub pre-release 同步发布；`latest` 仍为 0.6.0。
+
 ## 0.7.2 — GitHub 预发布版（2026-12-24）
 
 - 命名布局：`/layout save <名称>`、`open <名称>`、`list`、`delete <名称>`、`session <名称>`、`status`；恢复前检查未保存草稿、附件和发件箱。草稿与布局彼此独立，命名布局按本机配置文件 / Host / 启动路径隔离。
 - 保留 0.7.1 的 Workspace 目录编辑、侧问结果历史、多结果比较和显式上下文预览、DeepSeek 官方 ZIP 导入适配、Remote replay viewer 与 SSH/tmux 增强。
-- npm 不发布；本版本仅作为 GitHub pre-release。
+- 最初仅作为 GitHub pre-release；后来以 0.7.2 版本发布到 npm `pre` 频道，`latest` 保持 0.6.0。
 
 ## 0.7.1-dev.0 — 未发布
 

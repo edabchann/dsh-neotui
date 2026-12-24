@@ -49,6 +49,7 @@ export class Term {
     this.decoder = new StringDecoder("utf8");
     this.buf = "";
     this.started = false;
+    this.noiseRestore = null;
     this.pasteBuf = null;
     this.pasting = false;  // inside a bracketed paste (200~ … 201~)
     this.dataHandler = (chunk) => this.#feed(this.decoder.write(chunk));
@@ -84,6 +85,8 @@ export class Term {
   stop() {
     if (!this.started) return;
     this.started = false;
+    this.noiseRestore?.();
+    this.noiseRestore = null;
     const o = this.output;
     // Delete every Kitty image before leaving the alternate screen; otherwise
     // placements survive /restart and overlay the newly started TUI.
@@ -100,6 +103,33 @@ export class Term {
     this.decoder = new StringDecoder("utf8");
     this.input.pause();
     if (typeof this.input.setRawMode === "function") this.input.setRawMode(false);
+  }
+
+  /** Keep a same-process stderr write from leaving the alternate screen
+   *  desynchronized. The original write is preserved; only a full repaint is
+   *  coalesced after it. Separate/non-TTY stderr is left untouched. */
+  repairAfterNoise(stream, repaint) {
+    if (!stream?.isTTY || typeof stream.write !== "function" || typeof repaint !== "function") return () => {};
+    if (this.noiseRestore) return this.noiseRestore;
+    const original = stream.write;
+    let queued = false;
+    const wrapped = function (...args) {
+      const result = original.apply(this, args);
+      if (!queued) {
+        queued = true;
+        setImmediate(() => {
+          queued = false;
+          if (stream.write === wrapped) {
+            try { repaint(); } catch {}
+          }
+        });
+      }
+      return result;
+    };
+    stream.write = wrapped;
+    const restore = () => { if (stream.write === wrapped) stream.write = original; };
+    this.noiseRestore = restore;
+    return restore;
   }
 
   /** Synchronize the terminal/tab/pane title without accepting control bytes. */

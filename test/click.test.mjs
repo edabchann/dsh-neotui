@@ -3732,7 +3732,7 @@ test("footer shows effective session time, start time, and a live clock", () => 
   assert.ok(/\d{2}:\d{2}:\d{2}/.test(text1), `live clock present: ${text1.slice(0, 80)}`);
 });
 
-test("Esc exits input without interrupting; normal-mode Esc may interrupt", async () => {
+test("Esc exits input, then requires a visible second-press confirmation to interrupt", async () => {
   const app = headlessApp();
   const calls = [];
   app.api.call = async (m, p) => { calls.push([m, p]); return { items: [] }; };
@@ -3743,15 +3743,70 @@ test("Esc exits input without interrupting; normal-mode Esc may interrupt", asyn
   app.onEvent({ type: "key", name: "escape" });
   assert.equal(calls.length, 0, "no accidental cancel from editor Esc");
   assert.equal(app.focused, app.chat, "esc left insert mode");
-  // NORMAL mode, idle: no cancel call
-  app.chat.running = false;
-  calls.length = 0;
+  // NORMAL mode: first press only arms an explicit, prominent confirmation.
   app.onEvent({ type: "key", name: "escape" });
-  assert.equal(calls.length, 0, "no cancel when nothing runs");
-  // NORMAL mode, running via the sessions snapshot only: still interrupts
-  app.sessions = [{ sessionId: "s1", running: true }];
+  assert.equal(calls.length, 0, "first NORMAL Esc must not cancel");
+  app.renderFrame();
+  const confirmText = app.screen.toPlain().replaceAll(" ", "");
+  assert.match(confirmText, /再按一次Esc：中断当前回合/);
+  assert.match(confirmText, /其他按键取消/);
   app.onEvent({ type: "key", name: "escape" });
   assert.deepEqual(calls.at(-1), ["session.cancel", { sessionId: "s1" }], "sessions snapshot fallback works");
+  assert.equal(app.interruptConfirm, null, "confirmation is consumed exactly once");
+});
+
+test("Esc confirmation is cancelled by another key, session status, and selection-mode priority", () => {
+  const app = headlessApp();
+  app.currentSession = "s1";
+  app.chat.running = true;
+  const calls = [];
+  app.api.call = async (...args) => { calls.push(args); return { items: [] }; };
+  app.onEvent({ type: "key", name: "escape" });
+  app.onEvent({ type: "key", name: "char", key: "j", text: "j", ctrl: false, alt: false });
+  assert.equal(calls.length, 0, "an independent key dismisses confirmation");
+  assert.equal(app.interruptConfirm, null);
+
+  app.chat.cursorMode = "visual";
+  app.onEvent({ type: "key", name: "escape" });
+  assert.equal(app.interruptConfirm, null, "Esc exits visual selection before cancellation flow");
+
+  app.chat.cursorMode = "block";
+  app.onEvent({ type: "key", name: "escape" });
+  assert.ok(app.interruptConfirm);
+  app.hostFrame({ type: "host/session-status", sessionId: "s1", running: false });
+  assert.equal(app.interruptConfirm, null, "turn completion dismisses confirmation");
+  assert.equal(calls.length, 0);
+});
+
+test("interrupt confirmation is session-epoch scoped and expires", () => {
+  const app = headlessApp();
+  app.currentSession = "s1";
+  app.chat.running = true;
+  app.onEvent({ type: "key", name: "escape" });
+  app.currentSession = "s2";
+  app.sessionEpoch++;
+  app.sessions = [{ sessionId: "s2", running: true }];
+  app.onEvent({ type: "key", name: "escape" });
+  assert.equal(app.interruptConfirm.sessionId, "s2", "old-session Esc cannot confirm against the new session");
+  app.interruptConfirm.until = 0;
+  app.onEvent({ type: "key", name: "char", key: "j", text: "j", ctrl: false, alt: false });
+  assert.equal(app.interruptConfirm, null, "expired confirmation is discarded");
+});
+
+test("forced repaint clears terminal residue and confirmation fits a narrow screen", () => {
+  const app = headlessApp();
+  app.currentSession = "s1";
+  app.chat.running = true;
+  app.screen.resize(24, 7);
+  app.resize(24, 7);
+  app.onEvent({ type: "key", name: "escape" });
+  app.renderFrame();
+  const before = app.term.output.chunks.length;
+  assert.equal(app.forceFullRedraw(), true);
+  const writes = app.term.output.chunks.slice(before).join("");
+  assert.ok(writes.includes("\x1b[2J\x1b[H"), "physical terminal is cleared before full framebuffer repaint");
+  assert.match(app.screen.toPlain().replaceAll(" ", ""), /再按一次Esc/);
+  assert.ok(app.screen.prev?.length === 7 && app.screen.prev.every((row) => row.length === 24));
 });
 
 test("re-expanding a folded tool at the bottom keeps the header in view", () => {

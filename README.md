@@ -11,7 +11,7 @@
 
 ## 兼容性
 
-**0.7.2 GitHub 预发布版** · 不发布到 npm；0.6.0 仍是 npm 正式版。已在隔离环境验证 DSH 0.2/0.3/0.4 attach 与 0.4 bundle。已有 Host 优先用[独立客户端连接](#连接已有-web-host)；要由 TUI 启动自己的 Host，请用[独立 profile](#独立-dsh-profile)。从旧版升级请先看[升级和回退](docs/workbench.md#升级和回退)。
+**0.7.3 预发布版** · 已发布到 npm `pre` 频道与 GitHub pre-release；`latest` 仍为 0.6.0。已在隔离环境验证 DSH 0.2/0.3/0.4 attach 与 0.4 bundle。已有 Host 优先用[独立客户端连接](#连接已有-web-host)；要由 TUI 启动自己的 Host，请用[独立 profile](#独立-dsh-profile)。从旧版升级请先看[升级和回退](docs/workbench.md#升级和回退)。
 
 已发布 0.6.0 的实测 Host 为 **DSH 0.3.0-rc.2** 和 **0.2.2-rc.5**；当前开发版已在隔离环境验证 **0.2.2-rc.5、0.3.0-rc.2、0.4.0-alpha.1** attach，并通过 0.4 自托管 bundle PTY。0.2.2-rc.5 走名为 `0.1.5` 的协议分支；自托管 bundle 需按匹配的 DSH 主版本安装，不要装进 0.2 Host。更老的 legacy 仅保留回退路径。见[兼容矩阵](docs/compatibility.md)。
 
@@ -77,7 +77,7 @@ dsh --profile dsh-neotui --host 127.0.0.1 --port 3981
 
 ### 连接已有 Web Host
 
-无需安装 profile。已发布独立客户端可用 `npm install -g dsh-neotui@0.6.0` 安装；GitHub 预发布版 0.7.2 不发布到 npm。已安全设置 `DSH_TUI_TOKEN` 时运行 `dsh-neotui --attach 3080`，端口换成你的 Web Host 端口。
+无需安装 profile。已发布独立客户端可用 `npm install -g dsh-neotui@0.6.0` 安装；0.7.3 预发布版使用 `npm install -g dsh-neotui@pre`（`latest` 仍为 0.6.0）。已安全设置 `DSH_TUI_TOKEN` 时运行 `dsh-neotui --attach 3080`，端口换成你的 Web Host 端口。
 
 也可从源码连接。下例适用于 Bash 和 Zsh。先把 `cd` 后的路径换成你的仓库根目录，再整段执行。看到提示后只在本机终端粘贴 `dsh web` 启动 URL 中 `token=` 对应的值，按回车。输入不回显，令牌只在子 shell 中设置。
 

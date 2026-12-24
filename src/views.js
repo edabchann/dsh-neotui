@@ -3311,6 +3311,8 @@ export class App {
     this.menu = null;
     this.toastMsg = null;
     this.toastUntil = 0;
+    this.interruptConfirm = null;
+    this.lastIntegrityPaint = Date.now();
     this.jobs = [];
     this.jobsBySession = new Map(); // sessionId → latest session/jobs snapshot
     this.subagentStatsBySession = new Map();
@@ -4152,6 +4154,7 @@ export class App {
 
   /** Public entry for frame injection (scripted tests, future RPC). */
   injectFrame(frame) {
+    if (frame.type === "session/event" && frame.sessionId === this.interruptConfirm?.sessionId && frame.event?.type === "turn/start") this.interruptConfirm = null;
     this.notifications.onFrame(frame);
     switch (frame.type) {
       case "question/requested":
@@ -4222,6 +4225,7 @@ export class App {
   hostFrame(frame) { this.#onHostFrame(frame); }
 
   #onHostFrame(frame) {
+    if (frame.type === "host/session-status" && frame.sessionId === this.interruptConfirm?.sessionId && !frame.running) this.interruptConfirm = null;
     this.notifications.onFrame(frame);
     if (frame.type === "host/session-added" || frame.type === "host/session-removed") {
       this.refreshSessions();
@@ -4705,16 +4709,22 @@ export class App {
     this.refreshSessions();
   }
 
-  /** ESC 打断: cancel the current turn if it is running. The chat's live
-   *  `running` flag (jobs mux frames + streaming nodes) is the fast source;
-   *  the (≤5s-fresh) session list is the fallback. Returns true if a cancel
-   *  request was actually sent. */
+  /** Session-scoped two-press Esc cancellation. */
   #interruptIfRunning() {
     if (!this.currentSession) return false;
     const running = this.chat.running || !!this.sessions.find((s) => s.sessionId === this.currentSession)?.running;
     if (!running) return false;
-    this.cancelSession({ sessionId: this.currentSession });
-    this.toast("已请求中断当前回合");
+    const now = Date.now();
+    const pending = this.interruptConfirm;
+    if (pending && pending.sessionId === this.currentSession && pending.epoch === this.sessionEpoch && now < pending.until) {
+      this.interruptConfirm = null;
+      this.cancelSession({ sessionId: pending.sessionId });
+      this.toast("已请求中断当前回合");
+      return true;
+    }
+    this.interruptConfirm = { sessionId: this.currentSession, epoch: this.sessionEpoch, until: now + 2500 };
+    this.toastMsg = null;
+    this.redraw();
     return true;
   }
 
@@ -4769,6 +4779,7 @@ export class App {
       } else Object.assign(this.lastMainLeaf,{sessionId,scroll:0,follow:true});
     }
     const epoch = ++this.sessionEpoch;
+    this.interruptConfirm = null;
     // Draft mirror: park the current session's unsubmitted text under its id
     // so switching back restores exactly what was being typed (web parity).
     const prevId = this.currentSession;
@@ -5710,6 +5721,21 @@ export class App {
       }
       return;
     }
+    if (this.interruptConfirm) {
+      const pending = this.interruptConfirm;
+      const running = pending.sessionId === this.currentSession && pending.epoch === this.sessionEpoch &&
+        (this.chat.running || !!this.sessions.find((s) => s.sessionId === pending.sessionId)?.running);
+      if (!running || Date.now() >= pending.until || this.popup || this.overlay || this.menu || this.fullBuffer || this.searchActive || this.renameInput) {
+        this.interruptConfirm = null;
+        this.redraw();
+      } else if (ev.type === "key" && ev.name === "escape") {
+        this.#interruptIfRunning();
+        return;
+      } else if (ev.type !== "resize") {
+        this.interruptConfirm = null;
+        this.redraw();
+      }
+    }
     if (this.swallowRelease && ev.type === "mouse" && ev.kind === "release") {
       this.swallowRelease = false;
       return; // a press just closed an overlay; eat its matching release
@@ -5995,6 +6021,12 @@ export class App {
         this.redraw();
         return;
       }
+      // Ctrl+Shift+R forces a full repaint without colliding with Ctrl+L tab navigation.
+      if (ev.ctrl && ev.shift && ev.name === "char" && ev.key?.toLowerCase() === "r") {
+        this.forceFullRedraw();
+        this.toast("终端已完整重绘");
+        return;
+      }
       // Structural window/tab keys (NORMAL mode only — INSERT keeps editor
       // semantics: Tab still completes in the input, Ctrl+Left/Right are editor
       // motions). Tab toggles the focused window (list ↔ main); Backtab cycles
@@ -6023,8 +6055,8 @@ export class App {
         return;
       }
       if (ev.name === "escape") {
-        // Esc in NORMAL mode interrupts a running turn (one press, regardless
-        // of focus); otherwise it steps back toward the chat view.
+        // Selection/search modes retain first refusal; interruption uses a
+        // separate second Esc press and never fires directly from key one.
         if (this.focused === this.chat && (this.searchQuery || this.chat.cursorMode !== 'block' || this.chat.selStart != null)) {
           this.chat.onKey(ev); this.redraw(); return;
         }
@@ -6681,6 +6713,16 @@ export class App {
     this.dirty = true;
   }
 
+  forceFullRedraw() {
+    if (!this.term?.output?.write) return false;
+    this.screen.prev = null;
+    this.term.output.write("\x1b[2J\x1b[H");
+    this.renderFrame();
+    this.dirty = false;
+    this.lastIntegrityPaint = Date.now();
+    return true;
+  }
+
   // ---- main loop ----
 
   /** DeepSeek-style boot splash: white background, DEEPSEEK wordmark fading
@@ -6728,6 +6770,15 @@ export class App {
     const tick = () => {
       try {
         this.tickWelcomeShimmer(Date.now());
+        const now = Date.now();
+        if (this.interruptConfirm && now >= this.interruptConfirm.until) { this.interruptConfirm = null; this.dirty = true; }
+        // A sibling process sharing the PTY cannot be intercepted here. Repair
+        // the physical screen periodically without diffing against stale cells.
+        if (now - this.lastIntegrityPaint >= 10000) {
+          this.screen.prev = null;
+          this.lastIntegrityPaint = now;
+          this.dirty = true;
+        }
         // While the splash waits for a key, only the blinking prompt is
         // repainted — the real UI must not render underneath it.
         if (this.splashWaiting) {
@@ -6953,6 +7004,7 @@ export class App {
     if (this.overlay) this.overlay.render(s);
     this.#renderToast(s);
     if (this.popup) this.popup.render(s);
+    this.#renderInterruptConfirm(s);
     if (this.renameInput && this.popup) this.renameInput.render(s);
 
     const out = s.render();
@@ -7005,6 +7057,20 @@ export class App {
     const y = Math.max(1, this.chat.input.y - this.chat.todoHeight() - 2);
     s.fillRect(x0, y, x0 + w - 1, y, " ", { bg: T.ACCENT });
     s.text(x0 + 1, y, truncate(this.toastMsg, w - 2), { fg: T.SELFG, bg: T.ACCENT, attrs: 1 });
+  }
+
+  #renderInterruptConfirm(s) {
+    const pending = this.interruptConfirm;
+    if (!pending || this.popup || this.overlay || this.menu || this.fullBuffer || this.searchActive || this.renameInput ||
+        Date.now() >= pending.until || pending.sessionId !== this.currentSession || pending.epoch !== this.sessionEpoch) return;
+    const w = Math.max(1, Math.min(s.w - 2, 52));
+    const h = Math.max(1, Math.min(s.h, 5));
+    const x = Math.max(0, Math.floor((s.w - w) / 2));
+    const y = Math.max(0, Math.floor((s.h - h) / 2));
+    s.fillRect(x, y, x + w - 1, y + h - 1, " ", { fg: T.SELFG, bg: T.ERR });
+    if (w >= 4 && h >= 3) s.box(x, y, x + w - 1, y + h - 1, { fg: T.SELFG, bg: T.ERR }, "确认中断");
+    if (h > 2) s.text(x + 2, y + 2, truncate("再按一次 Esc：中断当前回合", w - 4), { fg: T.SELFG, bg: T.ERR, attrs: 1 });
+    if (h > 3) s.text(x + 2, y + 3, truncate("其他按键取消 · 2.5 秒后自动取消", w - 4), { fg: T.SELFG, bg: T.ERR });
   }
 
   titleOf() {

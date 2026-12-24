@@ -46,6 +46,7 @@ export function launchTui(opts = {}) {
   screen.resize(term.w, term.h);
   app.resize(term.w, term.h);
   term.start();
+  term.repairAfterNoise(process.stderr, () => app.forceFullRedraw());
   process.on("SIGINT", () => app.stop());
   process.on("SIGTERM", () => app.stop());
   const crashLog = (kind, value) => {

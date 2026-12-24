@@ -4,7 +4,7 @@
 
 ## 实测矩阵
 
-0.6.0 已发布行记录 npm 正式验收；0.7.2 是 GitHub pre-release，不发布到 npm。下表的 attach 测试使用独立客户端及自动协议识别，不更改 Host profile。
+0.6.0 已发布行记录 npm 正式验收；0.7.3 以 npm `pre` 频道与 GitHub pre-release 发布，`latest` 仍为 0.6.0。下表的 attach 测试使用独立客户端及自动协议识别，不更改 Host profile。
 
 | Web Host（CLI 包版本） | 自动识别的协议 | `--attach --session` 恢复 | 发送、实时回答、历史分页 | 自托管 bundle |
 | --- | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ python3 test/compat-previous.py \
 2. 在 PTY 中按 `i`，输入新消息并回车。回答头部出现时，尾部尚未出现且 Host 仍报告回合运行中；随后必须显示尾部。
 3. 按 `Esc` 回正文，`Space s c` 打开缓存诊断，`2` 切换到请求页，`q` 返回。`Ctrl+Q` 退出后检查终端备用屏幕恢复。按每个 Host 支持的 `session/page` 或 `session/events` 回读会话，确认用户消息与助手回答各持久化一次。
 
-这张表把已发布 0.6.0 的验收与当前 0.7.2 GitHub pre-release 候选验证分开。0.4 attach 已走完整对话和缓存诊断；0.3/0.4 bundle 均在本机隔离 profile 通过含审批、文件和实时流的完整 PTY。发布前仍须等待 GitHub main 和 tag CI。结果只覆盖表中具体版本，不代表整条 0.2/0.3/0.4 版本线；跨机网络与真实供应商不在覆盖范围。
+这张表把已发布 0.6.0 的验收与当前 0.7.3 预发布候选验证分开。0.4 attach 已走完整对话和缓存诊断；0.3/0.4 bundle 均在本机隔离 profile 通过含审批、文件和实时流的完整 PTY。发布前仍须等待 GitHub main 和 tag CI。结果只覆盖表中具体版本，不代表整条 0.2/0.3/0.4 版本线；跨机网络与真实供应商不在覆盖范围。
 
 ## 供应商与缓存的隔离验证
 

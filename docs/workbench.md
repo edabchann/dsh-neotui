@@ -1,6 +1,6 @@
 # dsh-neotui 工作台指南
 
-适用于已发布的 0.6.0 与 GitHub 预发布的 0.7.2。先看[安装与启动](../README.md#安装与启动)和[Host 实测范围](compatibility.md)。以下按键默认从对话正文的 NORMAL 模式开始；`Space w l` 是依次按空格、w、小写 L。
+适用于已发布的 0.6.0 与预发布的 0.7.3（npm `pre` / GitHub pre-release）。先看[安装与启动](../README.md#安装与启动)和[Host 实测范围](compatibility.md)。以下按键默认从对话正文的 NORMAL 模式开始；`Space w l` 是依次按空格、w、小写 L。
 
 ## 升级和回退
 
