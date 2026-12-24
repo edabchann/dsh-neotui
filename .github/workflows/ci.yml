@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ["22.x", "24.22.3", "26.x"]
+        node: ["24.22.3", "26.x"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,10 +22,10 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
       - name: Pack both packages and install the standalone CLI offline
-        if: matrix.node == '22.x'
+        if: matrix.node == '24.22.3'
         run: npm run test:install -- --client-only
       - name: Pack and install both packages in clean directories
-        if: matrix.node != '22.x'
+        if: matrix.node == '26.x'
         run: npm run test:install
       - name: Exercise a private DSH Host in a real PTY
         if: matrix.node == '26.x'

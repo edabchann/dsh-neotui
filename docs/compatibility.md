@@ -16,7 +16,7 @@
 
 ## 如何复现
 
-在[源码仓库](https://github.com/edabchann/dsh-neotui)根目录运行（npm 客户端不包含测试脚本）。需要支持 PTY 的 POSIX 环境、Python 3 和已安装且可执行的 DSH CLI。实测环境为 Linux、Python 3.14.10、Node.js 26.15.0。单独客户端声明 Node.js `>=22`；启动上述两个 Host 时还要分别满足它们的 Node.js 要求 `>=24.9.0` 和 `^24.22.3 || >=26.13.1`。
+在[源码仓库](https://github.com/edabchann/dsh-neotui)根目录运行（npm 客户端不包含测试脚本）。需要支持 PTY 的 POSIX 环境、Python 3 和已安装且可执行的 DSH CLI。实测环境为 Linux、Python 3.14.10、Node.js 26.15.0。本版独立客户端和自托管 bundle 均要求 Node.js `^24.22.3 || >=26.13.1`，以与已测 DSH 0.3 / 0.4 引擎范围一致。
 
 ```bash
 # 必测旧版；把路径换成本机已有的 CLI，也可通过 DSH_TUI_PREVIOUS_CLI 指定。
