@@ -69,6 +69,33 @@ test("0.3 工作区首帧和增量共享一条流；轮询和额外监听者不�
   assert.deepEqual(more.at(-1), baseline("other").value);
 });
 
+test("0.4 environment 帧与未知增量不清空快照，后续 workspace 更新仍继续", async t => {
+  const { api, sockets } = client(t);
+  const snapshots = [];
+  const stop = api.followWorkspaces(value => snapshots.push(value));
+  await tick();
+  const [socket] = sockets;
+  const environment = { environmentId: "env1", resources: [{ kind: "dir", path: "/main" }] };
+  socket.push({ type: "baseline", value: {
+    items: [row("one")], archivedSessionIds: [], environments: [environment],
+  } });
+  socket.push({ type: "environment", environment: {
+    environmentId: "env1", resources: [{ kind: "dir", path: "/main" }, { kind: "dir", path: "/shared" }],
+  } });
+  const changed = snapshots.at(-1);
+  assert.equal(changed.items[0].workspaceId, "one");
+  assert.deepEqual(changed.environments[0].resources.map(item => item.path), ["/main", "/shared"]);
+  socket.push({ type: "some-future-increment", arbitrary: true });
+  assert.equal(snapshots.at(-1), changed, "unknown frame is ignored without publishing feed failure");
+  socket.push({ type: "upsert", workspace: { ...row("one"), path: "/new-main", defaultEnvironmentId: "env1" } });
+  assert.equal(snapshots.at(-1).items[0].path, "/new-main");
+  socket.push({ type: "environmentRemoved", environmentId: "env1" });
+  assert.deepEqual(snapshots.at(-1).environments, []);
+  socket.push({ type: "archived", archivedSessionIds: ["archived"] });
+  assert.deepEqual(snapshots.at(-1).archivedSessionIds, ["archived"]);
+  stop();
+});
+
 test("断开通知 null，重连后只接受新基线；取消后不再订阅", async t => {
   const { api, sockets } = client(t);
   const seen = [];

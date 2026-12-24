@@ -106,8 +106,9 @@ export async function runSideQuestion(question, context = "", {
     if (!["host", "direct"].includes(mode)) throw new SideQuestionError("btw.mode 仅支持 host 或 direct");
     const provider = (config.provider ?? selection?.provider)?.trim();
     const model = (config.model ?? selection?.model)?.trim();
-    const sameHost = mode === "host" && provider === selection?.provider;
-    const include = config.includeContext === true || (sameHost && config.includeContext === undefined);
+    // Context is sensitive and never inferred from the current route. The UI
+    // must explicitly present and confirm it before setting includeContext.
+    const include = config.includeContext === true;
     const messages = buildMessages(q, include ? context.slice(-6000) : "");
     // Resolve promptly even if a third-party Host adapter ignores cancellation.
     const cancelled = new Promise((_, reject) => {

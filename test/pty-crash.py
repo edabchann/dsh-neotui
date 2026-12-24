@@ -6,7 +6,7 @@
 #   port, seed one session through the public HTTP API with a unique title and
 #   message marker, then attach the TUI with that host's launch token and assert
 #   the rendered frame carries the HOST-returned values — the sidebar title
-#   proves session/list, the marker message proves session/page. This covers the
+#   proves session/list, the marker message proves the paged history endpoint. This covers the
 #   wire contract end to end, not terminal lifecycle alone.
 # Phase 3 (approval push): same private host, but its model route points at a
 #   local stub that requests a sandbox escalation. The Host therefore opens an
@@ -329,7 +329,7 @@ def data_phase(env):
             "no runtime fatal": not any(term in raw for term in ("TypeError", "RangeError", "Cannot find package", "plugin(s) failed to load", "fatal:")),
             # session/list: the sidebar row renders the title the host returned.
             "host session title rendered (session/list)": marker in text,
-            # session/page: the chat pane renders the durable user message text.
+            # Paged session history: the chat pane renders the durable message.
             "host session message rendered (session/page)": f"{marker}-MSG" in text,
             "profile diagnostics stay off the terminal": "[api]" not in raw,
         }
@@ -484,11 +484,11 @@ def start_stub_llm(stream_deltas=None, stream_delay=1.0, tool_name="bash", tool_
     return server, server.server_address[1]
 
 
-def approval_decision(port, token, session_id):
+def approval_decision(port, token, session_id, history_endpoint="session/page"):
     """Read back the durable approval decision and tool result for the session."""
     items = api_session(port, token, "session/list", {"_request": {}})["items"]
     item = next((entry for entry in items if entry["sessionId"] == session_id), None)
-    page = api_session(port, token, "session/page", {"request": {
+    page = api_session(port, token, history_endpoint, {"request": {
         "address": {"kind": "session", "sessionId": session_id},
         "throughSeq": (item or {}).get("projections", {}).get("asOfSeq", 0),
         "maxMessages": 60,
@@ -504,7 +504,7 @@ def approval_decision(port, token, session_id):
     }
 
 
-def approval_phase(env):
+def approval_phase(env, history_endpoint="session/page"):
     """Phase 3: a real approval frame must reach the TUI and its answer must land."""
     server, stub_port = start_stub_llm()
     process, port, token, log = boot_private_host(
@@ -561,7 +561,7 @@ def approval_phase(env):
         text = plain(raw_bytes)
         decision = {}
         for _ in range(20):
-            decision = approval_decision(port, token, session_id)
+            decision = approval_decision(port, token, session_id, history_endpoint)
             if decision["outcomes"] or decision["ran"]:
                 break
             time.sleep(1)
@@ -940,7 +940,8 @@ def main():
             if not ok:
                 failed.append(name)
 
-    approval_checks, approval_capture = approval_phase(env)
+    approval_endpoint = "session/events" if os.environ.get("DSH_TUI_COMPAT_HISTORY") == "session/events" else "session/page"
+    approval_checks, approval_capture = approval_phase(env, approval_endpoint)
     if approval_checks is None:
         failed.append("private Host for approval push did not boot")
     else:

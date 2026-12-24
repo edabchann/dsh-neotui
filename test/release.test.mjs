@@ -19,6 +19,12 @@ test("release versions, host compatibility and runtime dependencies stay in sync
   }
 });
 
+test("bundle explicitly supports the tested DSH 0.3 and 0.4 prereleases", () => {
+  assert.equal(bundle.engines.dsh, "^0.3.0-rc.2 || ^0.4.0-alpha.1");
+  assert.equal(bundle.dependencies["@deepseek-ai/dsh-cmdline"], "^0.3.0-rc.2 || ^0.4.0-alpha.1");
+  assert.equal(bundle.dependencies["@deepseek-ai/cordis"], "~4.2.0 || ~4.2.2-alpha.3");
+});
+
 test("bundle tarball rejects leaked local state and missing startup files", () => {
   const files = ["package.json", "LICENSE", "src/index.js", "src/startup.js", "cordis.patch.yml"].map((path) => ({ path }));
   checkFiles(app, files);

@@ -88,7 +88,8 @@ export class DiffPanel extends Widget {
       const data = git ? await gitChanges(this.localRoot, signal) : sessionChanges(nodes);
       if (signal.aborted) return;
       this.files = data.files;
-      this.info = git ? `${data.base} → 工作树（含未跟踪）${data.filters ? " · 禁用外部过滤器" : ""} · ${data.root}`
+      const tracking = data.ahead == null ? "无上游" : data.ahead || data.behind ? `↑${data.ahead} ↓${data.behind}` : "与上游同步";
+      this.info = git ? `${data.base} · ${data.branch} ${tracking} → 工作树（含未跟踪）${data.filters ? " · 禁用外部过滤器" : ""} · ${data.root}`
         : `${this.localRoot ? "" : "本地 Git 未授权 · "}已加载的工具事件片段，非 Git 净变化 · ${this.app.currentSession ?? "无会话"}`;
       let add = 0, del = 0, unknown = 0;
       for (const file of this.files) {

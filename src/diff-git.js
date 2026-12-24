@@ -61,6 +61,26 @@ function parseStats(text) {
   return files;
 }
 
+// Repository metadata is informational only. Revisions are fixed Git syntax,
+// and a missing upstream (or detached HEAD) must not prevent the diff loading.
+async function branchSummary(git, signal) {
+  let branch = "分离 HEAD";
+  try {
+    branch = (await git(["symbolic-ref", "--quiet", "--short", "HEAD"], signal)).trim() || branch;
+  } catch (err) {
+    signal?.throwIfAborted();
+    if (err.code !== 1) branch = "未知分支";
+  }
+  try {
+    const text = await git(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], signal);
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(text);
+    return { branch, ahead: match ? Number(match[1]) : null, behind: match ? Number(match[2]) : null };
+  } catch {
+    signal?.throwIfAborted();
+    return { branch, ahead: null, behind: null };
+  }
+}
+
 // A git ls-files entry may be a symlink, a FIFO, a directory, or disappear
 // before we open it. Never follow it or read an unbounded stream.
 async function newFile(root, path, remaining) {
@@ -91,6 +111,7 @@ export async function gitChanges(localRoot, signal) {
   const inside = await git(["rev-parse", "--is-inside-work-tree"], signal);
   if (inside.trim() !== "true") throw new Error("不是 Git 工作树");
   const filterFlags = await disableFilters(git, signal);
+  const summary = await branchSummary(git, signal);
   let tree;
   try { tree = (await git(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"], signal)).trim(); }
   catch (err) { if (err.code !== 1) throw err; } // no first commit yet
@@ -122,7 +143,7 @@ export async function gitChanges(localRoot, signal) {
       return git([...flags, ...diff, "--patch", "-U3", tree, "--", path], signal);
     };
   }
-  return { files, base: tree ? "HEAD" : "空树", root, truncated, filters: !!filterFlags.length };
+  return { files, base: tree ? "HEAD" : "空树", root, truncated, filters: !!filterFlags.length, ...summary };
 }
 
 function safePath(path) {

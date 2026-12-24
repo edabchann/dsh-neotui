@@ -1,6 +1,7 @@
 // term.js — Raw-mode terminal: alternate screen, SGR mouse (1000/1002/1003/1006),
 // bracketed paste, kitty keyboard (best-effort), key + mouse event decoding.
 import { StringDecoder } from "node:string_decoder";
+import { notificationSequence, titleSequence } from "./terminal-capabilities.js";
 
 export function detectKitty(env = process.env) {
   return Boolean(env.KITTY_WINDOW_ID || env.TERM_PROGRAM === "WezTerm" || /kitty/i.test(env.TERM ?? ""));
@@ -24,11 +25,22 @@ const KITTY_KEY_NAMES = {
 };
 
 export class Term {
-  constructor({ input = process.stdin, output = process.stdout, onEvent, onResize, kitty = false } = {}) {
+  constructor({ input = process.stdin, output = process.stdout, onEvent, onResize, kitty = false,
+    plain = process.env.DSH_TUI_PLAIN === "1",
+    noMouse = process.env.DSH_TUI_NO_MOUSE === "1",
+    noImage = process.env.DSH_TUI_NO_IMAGE === "1" || process.env.DSH_TUI_NO_KITTY === "1",
+    titleMode = process.env.DSH_TUI_TITLE_MODE ?? "osc",
+    notificationMode = process.env.DSH_TUI_NOTIFY_MODE ?? "none" } = {}) {
     this.input = input; this.output = output;
     this.onEvent = onEvent ?? (() => {});
     this.onResize = onResize ?? (() => {});
-    this.kitty = kitty;
+    this.plain = plain;
+    this.noMouse = noMouse || plain;
+    this.noImage = noImage || plain;
+    this.kittyKeyboard = kitty;
+    this.titleMode = ["osc", "tmux", "none"].includes(titleMode) ? titleMode : "none";
+    this.notificationMode = ["none", "osc9", "osc777", "bell"].includes(notificationMode) ? notificationMode : "none";
+    this.kitty = kitty && !this.noImage;
     this.kittyActive = false;  // set when the terminal answers the CSI ? u query
     this.cellSize = null;      // [w, h] chars + pixels from CSI 6/4 t replies
     this.pixelSize = null;     // [w, h] pixels
@@ -54,14 +66,16 @@ export class Term {
     if (this.kitty) o.write("\x1b_Ga=d,d=A,q=2\x1b\\"); // clear stale placements from a crashed/restarted run
     o.write("\x1b[?25l");   // hide cursor (shown only over the focused input)
     o.write("\x1b[5 q");    // DECSCUSR: blinking vertical bar caret
-    o.write("\x1b[?1000h"); // mouse: clicks
-    o.write("\x1b[?1002h"); // mouse: drag (not all-motion; terminal Shift-drag stays available for native selection)
-    o.write("\x1b[?1006h"); // SGR extended coordinates
+    if (!this.noMouse) {
+      o.write("\x1b[?1000h"); // mouse: clicks
+      o.write("\x1b[?1002h"); // mouse: drag (not all-motion; terminal Shift-drag stays available for native selection)
+      o.write("\x1b[?1006h"); // SGR extended coordinates
+    }
     o.write("\x1b[?2004h"); // bracketed paste
     o.write("\x1b[?7l");    // no autowrap (we clip ourselves)
-    if (this.kitty) { o.write("\x1b[>1u"); o.write("\x1b[?u"); }
+    if (this.kittyKeyboard) { o.write("\x1b[>1u"); o.write("\x1b[?u"); }
     // Cell/pixel geometry probes (XTerm rep): CSI 14 t → pixels, CSI 16 t → chars.
-    o.write("\x1b[14t\x1b[16t");
+    if (!this.noImage) o.write("\x1b[14t\x1b[16t");
     this.resizeHandler = () => this.#resize();
     process.on("SIGWINCH", this.resizeHandler);
     this.#resize();
@@ -74,8 +88,10 @@ export class Term {
     // Delete every Kitty image before leaving the alternate screen; otherwise
     // placements survive /restart and overlay the newly started TUI.
     if (this.kitty) o.write("\x1b_Ga=d,d=A,q=2\x1b\\");
-    o.write("\x1b[?7h\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0 q\x1b[?1049l");
-    if (this.kitty) o.write("\x1b[<u");
+    o.write("\x1b[?7h\x1b[?2004l");
+    if (!this.noMouse) o.write("\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+    o.write("\x1b[?25h\x1b[0 q\x1b[?1049l");
+    if (this.kittyKeyboard) o.write("\x1b[<u");
     process.off("SIGWINCH", this.resizeHandler);
     this.input.off("data", this.dataHandler);
     if (this.escTimer) clearTimeout(this.escTimer);
@@ -84,6 +100,18 @@ export class Term {
     this.decoder = new StringDecoder("utf8");
     this.input.pause();
     if (typeof this.input.setRawMode === "function") this.input.setRawMode(false);
+  }
+
+  /** Synchronize the terminal/tab/pane title without accepting control bytes. */
+  setTitle(title) {
+    const sequence = titleSequence(title, this.titleMode);
+    if (sequence) this.output.write(sequence);
+  }
+
+  /** Send a user-enabled, terminal-safe notification. */
+  notify(title, body) {
+    const sequence = notificationSequence(title, body, this.notificationMode);
+    if (sequence) this.output.write(sequence);
   }
 
   #resize() {
@@ -374,6 +402,7 @@ export class Term {
   }
 
   #mouse(params, final) {
+    if (this.noMouse) return;
     const [b = 0, x = 0, y = 0] = params.split(";").filter((s) => s !== "").map(Number);
     const kind = final === "M" ? "press" : "release";
     const motion = !!(b & 32);

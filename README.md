@@ -11,9 +11,9 @@
 
 ## 兼容性
 
-**0.6.0** · 已有 Web Host，优先用[独立客户端连接](#连接已有-web-host)；要由 TUI 启动自己的 Host，请用[独立 profile](#独立-dsh-profile)。从旧版升级请先看[升级和回退](docs/workbench.md#升级和回退)。
+**0.7.2 GitHub 预发布版** · 不发布到 npm；0.6.0 仍是 npm 正式版。已在隔离环境验证 DSH 0.2/0.3/0.4 attach 与 0.4 bundle。已有 Host 优先用[独立客户端连接](#连接已有-web-host)；要由 TUI 启动自己的 Host，请用[独立 profile](#独立-dsh-profile)。从旧版升级请先看[升级和回退](docs/workbench.md#升级和回退)。
 
-独立客户端已实测连接 **DSH 0.3.0-rc.2** 和 **0.2.2-rc.5**。后者走名为 `0.1.5` 的协议分支，请勿把新版 bundle 安装到旧 Host。自托管推荐 0.3.0-rc.2。更老的 legacy 仅保留回退路径。见[兼容矩阵](docs/compatibility.md)。
+已发布 0.6.0 的实测 Host 为 **DSH 0.3.0-rc.2** 和 **0.2.2-rc.5**；当前开发版已在隔离环境验证 **0.2.2-rc.5、0.3.0-rc.2、0.4.0-alpha.1** attach，并通过 0.4 自托管 bundle PTY。0.2.2-rc.5 走名为 `0.1.5` 的协议分支；自托管 bundle 需按匹配的 DSH 主版本安装，不要装进 0.2 Host。更老的 legacy 仅保留回退路径。见[兼容矩阵](docs/compatibility.md)。
 
 首次进入：`i` 输入，`Esc` 回到正文，`Space` 看可选操作，`:` 搜命令，`?` 看当前区域帮助。尝试 `Space w l` 右分屏、`Space s s` 打开会话库，选中另一会话按 `Enter`，再用 `Space a m` 看 Agent。更多示例见[工作台指南：分屏、SSH、轻量模型和数据边界](docs/workbench.md)。
 
@@ -38,7 +38,7 @@
 
 ## 安装与启动
 
-单独运行客户端需要 **Node.js 22 或更高版本**。独立 profile 还需满足 DSH 的运行要求：`dsh-neotui-app` 声明 DSH `^0.3.0-rc.2`、Node.js `^24.22.3 || >=26.13.1`。
+单独运行客户端需要 **Node.js 22 或更高版本**。npm 上已发布的 0.6.0 bundle 声明 DSH `^0.3.0-rc.2`；GitHub 预发布版 0.7.2 增加 `^0.4.0-alpha.1`，两者均要求 Node.js `^24.22.3 || >=26.13.1`。
 
 ### 独立 DSH profile
 
@@ -49,7 +49,7 @@ dsh plugin --profile dsh-neotui add dsh-neotui-app@0.6.0
 dsh --profile dsh-neotui
 ```
 
-**先试用**（仓库根目录、已安装 DSH 0.3.0-rc.2）：
+**先试用**（仓库根目录、已安装 DSH 0.3 或 0.4）：
 
 ```bash
 DSH_TUI_TEST_CLI="$(command -v dsh)" npm run dev:profile -- --cwd "$PWD"
@@ -77,7 +77,7 @@ dsh --profile dsh-neotui --host 127.0.0.1 --port 3981
 
 ### 连接已有 Web Host
 
-无需安装 profile。可用 `npm install -g dsh-neotui@0.6.0` 安装独立客户端；已安全设置 `DSH_TUI_TOKEN` 时直接运行 `dsh-neotui --attach 3080`，端口换成你的 Web Host 端口。
+无需安装 profile。已发布独立客户端可用 `npm install -g dsh-neotui@0.6.0` 安装；GitHub 预发布版 0.7.2 不发布到 npm。已安全设置 `DSH_TUI_TOKEN` 时运行 `dsh-neotui --attach 3080`，端口换成你的 Web Host 端口。
 
 也可从源码连接。下例适用于 Bash 和 Zsh。先把 `cd` 后的路径换成你的仓库根目录，再整段执行。看到提示后只在本机终端粘贴 `dsh web` 启动 URL 中 `token=` 对应的值，按回车。输入不回显，令牌只在子 shell 中设置。
 
@@ -281,6 +281,8 @@ TUI 支持：
 
 不同终端、tmux 和 SSH 环境对 Kitty graphics、keyboard、OSC 52 的支持不同。WezTerm 和 Kitty 是图片预览的推荐终端。
 
+当前会话名通过 OSC 2 同步到终端标题（默认启用，标题会过滤控制字符）。可用 `DSH_TUI_TITLE_MODE=none` 关闭，或设为 `tmux` 请求 tmux DCS passthrough（需 tmux 允许 passthrough）。断线恢复摘要显示中断时长与最大重试次数；连接管理和状态栏按往返时间标出低（≤100ms）、中（≤300ms）或高延迟。系统通知默认关闭；可用 `DSH_TUI_NOTIFY_MODE=osc9`、`osc777` 或 `bell` 显式启用对应终端通知协议。
+
 ## 实时更新
 
 DSH 0.3 的 `/connect` 会签发与单个 WebSocket 绑定的凭据。工作区快照、历史记录、实时对话和审批共用一条 `remote.mux` 连接；重连时重新认证。只对当前会话的 `session/follow` 发送 `activate: true`，读取历史不激活会话。队列和运行状态来自 `session/observeState`，后台任务来自 `job/list`，切换会话时取消旧订阅。
@@ -312,6 +314,17 @@ PTY 测试需要 Python 3、可执行的 DSH CLI 和真实终端支持；用 `DS
 node bin/dsh-tui.js --attach "${DSH_TUI_TEST_PORT:?}" --session "${DSH_TUI_TEST_SESSION:?}" \
   --incognito --script test/smoke.script --plain
 ```
+
+### Remote mux replay（开发者 CLI）
+
+默认关闭。`--replay-record FILE` 在正常 TUI 连接期间仅于退出时写出脱敏后的 Remote mux JSON；路径必须显式给出，目标必须不存在，文件以 `0600` 创建。路径中的 `..`（含 Windows 分隔符）会被拒绝，已有文件不会覆盖。录制仍使用内存 recorder 的脱敏规则，不保存 URL、Cookie、令牌或内容文本。
+
+```bash
+node bin/dsh-tui.js --replay-record ./tmp/remote-replay.json
+node bin/dsh-tui.js --replay-file ./tmp/remote-replay.json
+```
+
+`--replay-file FILE` 是纯离线 transport replay：读取文件后使用 replay WebSocket 依序发送记录的出站帧，并将匹配的入站帧逐行打印为 JSON；不会创建 `Api`，也不会调用 HTTP、Host、DNS 或真实 WebSocket。此模式不与 `--replay-record` 同时使用。
 
 ## 当前限制
 

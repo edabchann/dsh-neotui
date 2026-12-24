@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.2 — GitHub 预发布版（2026-12-24）
+
+- 命名布局：`/layout save <名称>`、`open <名称>`、`list`、`delete <名称>`、`session <名称>`、`status`；恢复前检查未保存草稿、附件和发件箱。草稿与布局彼此独立，命名布局按本机配置文件 / Host / 启动路径隔离。
+- 保留 0.7.1 的 Workspace 目录编辑、侧问结果历史、多结果比较和显式上下文预览、DeepSeek 官方 ZIP 导入适配、Remote replay viewer 与 SSH/tmux 增强。
+- npm 不发布；本版本仅作为 GitHub pre-release。
+
+## 0.7.1-dev.0 — 未发布
+
+- 补齐上一批功能：SSH/tmux 通知与重连摘要、侧问历史、多结果回看、迁移执行前置检查和 Remote replay 控制入口正在整合。
+
+## 0.7.0-dev.0 — 功能批次（未发布）
+
+- 多目录 Workspace：读取 DSH 0.4 environment，安全检查并切换未来新会话的主目录；旧 Host 不显示或调用新接口。
+- 工作台恢复：恢复分屏、标签、焦点、手动滚动位置；长会话渲染缓存采用有界 LRU，避免内存随历史无限增长。
+- 只读运维：新增 `/compat`、`/diagnose` 协议诊断和 `/activity` Agent/任务/队列控制台；错误、凭据、URL 和响应正文均做边界脱敏。
+- 终端效率：`--plain`、`--no-mouse`、`--no-image` 及对应环境变量；保留 Kitty 键盘协议的独立开关，适配 SSH、tmux 和窄终端。
+- 侧问与迁移：`/btw` 可显式选择最近对话、当前消息、选区或工具结果并把回答插入本地草稿；新增 JSON/JSONL 本地导入预检和迁移计划，不直接修改 Host。
+- 只读开发工具：Git Diff 显示分支与 ahead/behind；Remote mux 提供默认关闭、内存、脱敏录制及离线回放模块，不保存 URL、令牌、cookie 或正文。
+
+## 0.6.1 — DSH 0.4 兼容更新（开发中，尚未发布）
+
+- 会话历史优先调用 DSH 0.3.0-rc.3 之后的 `session/events`；对 0.3.0-rc.2 这类旧 Host，仅在新 endpoint 返回 404 后回退 `session/page`，并缓存该 Host 的选择。
+- Workspace follow 保留 DSH 0.4 baseline 的 environments 与 environment 增量，忽略未知增量而不清空快照；后续路径、排序和归档更新继续生效。
+- 自托管 bundle 增加 DSH 0.4.0-alpha.1、对应 `dsh-cmdline` 和 Cordis 依赖范围；添加隔离的 0.4 bundle PTY、attach、endpoint 及环境帧回归。尚未发布或推送。
+
 ## 0.6.0 — 2026-12-15
 
 - 供应商编辑依据连接的 Host 选择协议和高级选项，支持 Google Generative AI、缓存及模型兼容覆盖、传输、超时、重试、图片预算和受限的公开请求头。保存按继承后的有效值校验，不再由其他未改动的供应商阻断；新增本地校验和不带地址、请求头或凭据的自定义供应商复制。

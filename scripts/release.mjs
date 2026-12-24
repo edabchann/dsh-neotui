@@ -17,12 +17,12 @@ export function checkVersions(client, bundle) {
   assert.deepEqual(client.dependencies ?? {}, {}, "the standalone CLI must be dependency-free");
   assert.deepEqual(bundle.dependencies, {
     "dsh-neotui": client.version,
-    "@deepseek-ai/dsh-cmdline": "0.3.0-rc.2",
-    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-cmdline": "^0.3.0-rc.2 || ^0.4.0-alpha.1",
+    "@deepseek-ai/cordis": "~4.2.0 || ~4.2.2-alpha.3",
     commander: "~15.1.0",
   }, "review compatibility before changing the tested dependency set");
   assert.equal(client.engines.node, ">=22");
-  assert.deepEqual(bundle.engines, { node: "^24.22.3 || >=26.13.1", dsh: "^0.3.0-rc.2" });
+  assert.deepEqual(bundle.engines, { node: "^24.22.3 || >=26.13.1", dsh: "^0.3.0-rc.2 || ^0.4.0-alpha.1" });
   assert.equal(client.bin[client.name], "bin/dsh-tui.js");
   assert.equal(bundle.dsh.bundle.patch, "./cordis.patch.yml");
 }

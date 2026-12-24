@@ -29,6 +29,34 @@ function harness(bytes, kitty = false, opts = {}) {
 
 console.log("term.js decoder tests:");
 
+// Accessibility switches keep keyboard input intact while avoiding optional
+// terminal graphics and mouse protocols.
+{
+  const input = new PassThrough(), writes = [], events = [];
+  const output = { columns: 80, rows: 24, write: (s) => { writes.push(s); return true; } };
+  const term = track(new Term({ input, output, kitty: true, plain: true, onEvent: (event) => events.push(event) }));
+  term.start();
+  const start = writes.join("");
+  check("plain mode disables Kitty graphics and image probes", [term.kitty, start.includes("\x1b_G"), start.includes("\x1b[14t")], [false, false, false]);
+  check("no-image preserves the Kitty keyboard protocol", [term.kittyKeyboard, start.includes("\x1b[>1u")], [true, true]);
+  check("plain mode disables mouse tracking", [term.noMouse, start.includes("\x1b[?1000h"), start.includes("\x1b[?1002h"), start.includes("\x1b[?1006h")], [true, false, false, false]);
+  input.write(Buffer.from("\x1b[<0;11;6M\r", "utf8"));
+  check("plain mode ignores mouse but keeps keyboard events", events, [{ type: "key", name: "enter", ctrl: false, alt: false, shift: false }]);
+  term.stop(); activeTerms.delete(term);
+  check("plain mode cleanup avoids disabled mouse protocols", writes.join("").includes("\x1b[?1006l"), false);
+}
+{
+  const input = new PassThrough(), writes = [], events = [];
+  const output = { columns: 80, rows: 24, write: (s) => { writes.push(s); return true; } };
+  const term = track(new Term({ input, output, noMouse: true, noImage: true, onEvent: (event) => events.push(event) }));
+  term.start();
+  const start = writes.join("");
+  check("separate no-mouse and no-image options suppress optional protocols", [term.noMouse, term.kitty, start.includes("\x1b[14t"), start.includes("\x1b[?1000h")], [true, false, false, false]);
+  input.write(Buffer.from("\x1b[<64;11;6Mhello", "utf8"));
+  check("no-mouse option ignores SGR mouse reports", events, [{ type: "text", text: "hello" }]);
+  term.stop(); activeTerms.delete(term);
+}
+
 // SGR mouse (1006): CSI < b ; x ; y M/m — 1-based coords → 0-based
 {
   const { events } = harness("\x1b[<0;11;6M");

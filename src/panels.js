@@ -1797,6 +1797,9 @@ export class ImagePopup extends Popup {
         if (signal.aborted) return;
         this.kittyImage = image;
         this.imageKey = image.key;
+      } else if (this.app.term?.noImage) {
+        // Accessibility mode keeps the image metadata but does not launch a
+        // text-art converter or emit terminal graphics protocols.
       } else {
         const text = await this.tryChafa(data, signal);
         if (signal.aborted) return;

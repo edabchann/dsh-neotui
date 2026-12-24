@@ -1,6 +1,6 @@
 # dsh-neotui 工作台指南
 
-适用于 0.6.0。先看[安装与启动](../README.md#安装与启动)和[两代 Host 实测范围](compatibility.md)。以下按键默认从对话正文的 NORMAL 模式开始；`Space w l` 是依次按空格、w、小写 L。
+适用于已发布的 0.6.0 与 GitHub 预发布的 0.7.2。先看[安装与启动](../README.md#安装与启动)和[Host 实测范围](compatibility.md)。以下按键默认从对话正文的 NORMAL 模式开始；`Space w l` 是依次按空格、w、小写 L。
 
 ## 升级和回退
 
@@ -8,7 +8,7 @@
 
 1. **保留未发送内容。** 逐个会话检查草稿和附件，先另存或处理；旧版内存草稿不会跨进程恢复。若已有 `/outbox`，先到目标会话和 Host 队列核对未知回执，不要直接重发。普通退出会丢弃内存中的发件箱和附件。
 2. **备份本机配置。** `Ctrl+K` 可确认实际文件。目录按 `$DSH_HOME`、`$XDG_CONFIG_HOME`、`~/.config` 取第一个已设置项，备份其中的 `tui-config.json` 和 `tui-theme.txt`（若存在）。保留原有普通 JSON 对象即可，双槽快捷键、`prefixKeys`、输入与搜索历史继续使用。Linux 下配置读写不跟随文件符号链接；使用 dotfiles 链接或损坏的 JSON 时可能回退默认值且无法保存。先备份，再修正为普通文件，不要删除原件。
-3. **选择入口。** 已有 Web Host 继续用独立客户端 `--attach`。在 DSH 0.2.2-rc.5 上只升级客户端，不装新版 bundle。自托管先在 DSH 0.3.0-rc.2 用临时 profile 验证。源码客户端换版后用 `/restart`，不支持原地重启时退出并沿用原启动命令；`/reload` 不重新加载程序代码。
+3. **选择入口。** 已有 Web Host 继续用独立客户端 `--attach`。在 DSH 0.2.2-rc.5 上只升级客户端，不装新版 bundle。自托管按[兼容矩阵](compatibility.md)匹配 bundle 主版本，并先用临时 profile 验证。源码客户端换版后用 `/restart`，不支持原地重启时退出并沿用原启动命令；`/reload` 不重新加载程序代码。
 4. **验证习惯和隐私。** 在原会话检查标题、主题、历史和自定义按键。`z`、`/`、`:`、`-`、`Space`、`;` 等结构键可能优先于旧映射；可把冲突操作移到备用槽。要保留正文空格折叠，合并 `"leaderKey": ";"` 到配置。启用按工作区分区不会导入或删除旧共享历史，关闭分区可再次看到。文字草稿默认不落盘，打开 `privacy.persistDrafts` 后以明文保存（新文件 `0600`，不是加密）。
 5. **检查侧问。** `/btw` 不再自动读取旧的 DeepSeek 凭据。自托管默认走 Host；attach 需[显式配置直连模型](#给侧问单独选轻量模型)，不需要时可不配置。
 
@@ -30,7 +30,7 @@
 | --- | --- |
 | 左、下、上、右分屏 | `Space w h/j/k/l`，或 `p l/n/u/r` |
 | 关闭窗口但保留会话、交换位置、最大化/还原 | `p c`、`p x`、`p z` |
-| 保存/恢复本机布局 | `p s`、`p o` 或 `/layout` 恢复 |
+| 保存/恢复默认布局 | `p s`、`p o` 或 `/layout` |
 | 循环对话、轨迹、子代理、后台任务、文件改动 | `Shift+Tab` 或 `Ctrl+H/L` |
 | 侧栏移动、折叠/展开、首尾、预览卡 | `j/k`、`h/l`、`gg/G`、`p` |
 | 选块、首尾、按提问跳转、半页 | `j/k`、`gg/G`、`[` / `]`、`Ctrl+U/D` |
@@ -43,6 +43,19 @@
 `/reload` 在当前进程内重载界面与会话。`/restart` 需 Node 和平台支持 `process.execve`；遇到待审批、发件箱未清、未保存草稿或附件时拒绝重启。普通退出不会保存仅在内存里的内容。
 
 窗口树最多 8 个叶子（含侧栏），深度上限 4，分割时左右各至少 40 列或上下各至少 12 行。设置 `"restoreLayout": true` 可在正常退出时保存，下次用相同目标和启动目录恢复；明确的 `--session` 或重启交接优先。失效会话会被跳过。布局不是草稿备份。
+
+命名布局保存在独立的本机状态中，按 Host 和启动路径隔离；布局只保存窗口树、会话 ID、标签和滚动位置，不保存消息正文或草稿。常用命令：
+
+```text
+/layout save review       保存当前命名布局
+/layout list              浏览并恢复一个布局；从列表按 d 删除选中布局
+/layout open review       恢复命名布局
+/layout delete review     删除命名布局
+/layout session review    只打开该布局当前会话，不恢复分屏
+/layout status            查看布局数、草稿、附件和发件箱的恢复状态
+```
+
+恢复布局如果检测到附件或发件箱任务会停止，并提示先处理。草稿保存在独立文件，布局恢复不覆盖草稿；若有尚未持久化的草稿会给出提醒。命名布局受本机隐私与无痕策略约束。
 
 ## 搜索、工具和代理
 
@@ -168,6 +181,36 @@ NORMAL 下 `Ctrl+O` 看进度，`x` 取消、`r` 重试、`dd` 移除。0.3 流�
 - `--incognito` 或 `DSH_TUI_INCOGNITO=1` 本次暂停历史、文本草稿、布局和会话标记的本地读写，跳过 TUI 自动更新查询及本地诊断文件。不是沙箱；不删除 Host 日志，不禁止显式修改配置、外部编辑器临时文件、导出、剪贴板或模型请求。
 - 历史、`tui-drafts.json`、`tui-layout.json`、`tui-sessions.json` 和导出都是**明文**，新建本地状态与导出使用 `0600`，不是加密。不要将这些文件提交到仓库。
 - `/export` 导出到客户端当前进程目录。ZIP 可包含子代理日志，原始 Markdown 与 ZIP 由 Host 生成。JSON / JSONL 是原始事件；TXT、HTML 和本地筛选 Markdown 可按面板条件选择内容。内容筛选不保证脱敏，分享前自行检查。
+
+### Remote mux 调试录制与离线回放
+
+开发者可从 `src/transport/replay.js` 引入 `createReplayRecorder()`、
+`createRecordingWebSocket()` 和 `createReplaySocketFactory()`，为 `Api` 的
+`webSocket` 注入录制器包装或离线 socket。
+录制器默认 `enabled: false`，只在显式传入 `{ enabled: true }` 时在内存中收集
+`{ direction, frame }`；它不创建文件、不连接 Host，也不保存 URL、WebSocket
+选项、令牌、cookie 或正文。字符串 payload（路径、会话 ID、消息文本等）会被
+替换为 `[REDACTED]`，只有 `type`、`endpoint`、错误代码和 stream ID 等路由字段
+保留。使用 `recorder.snapshot()` 取得 JSON 后，是否写盘由调用方自行决定，并应
+先做人工复核。`createReplaySocketFactory(recording)` 只消费已有 recording，按
+`open` / `cancel` 顺序在内存中回放 inbound frames；它不会发起网络连接。回放
+默认严格检查帧类型和 endpoint，测试不完整 fixture 时可传 `{ strict: false }`。
+
+该功能是诊断适配器，不是历史备份或安全边界；不要把未脱敏导出、日志或 Host
+响应提交到仓库。
+
+### 导出文件预检与迁移报告
+
+当前版本提供**本地只读预检**和默认 dry-run 的显式迁移执行器；预检本身不会连接 Host，也不会创建、修改或删除会话。执行器只回放源文件中的 `user/message` 为新会话提问；助手/工具事件会跳过并报告，因 prompt 会重新调用模型、可能产生费用，不声称无损导入。执行器只有在调用方明确传入确认标记、目标 ID/标题和 Host API 后才会写入。对已有 JSON / JSONL 导出文件运行：
+
+```bash
+node src/session-import.js ./session-123.json
+node src/session-import.js ./session-123.jsonl --report ./migration-report.json
+```
+
+预检会检查 JSON 结构、事件 `seq` / `type`、重复序号、乱序与缺口、事件数量和文件大小上限，并报告导出中携带的源 `sessionId`。报告只包含元数据与冲突，不写入消息正文；`--report` 使用独占创建和 `0600` 权限，避免覆盖既有报告。预检通过时会打印一个**尚未写入 Host** 的新会话目标 ID，作为后续迁移适配器的输入；不会复用源 ID，也不会自动执行导入。`.jsonl` 也接受 `.ndjson` 扩展名。
+
+另有 `src/deepseek-chat-import.js` 提供 `importDeepseekChatArchive(api, workspaceId, filePath, { signal, onProgress })`：通过现有已认证 `Api.request` 将本地 regular ZIP 流式 POST 到 `/api/deepseek-chat-import/archive?workspaceId=…`，校验 Host 的 NDJSON 进度和最终摘要。它拒绝符号链接/非普通文件、非 ZIP 签名和超过 5 GiB 的输入，不写入 ZIP 内容、令牌、Host URL 或响应正文日志。此 Host importer **只接受官方 DeepSeek chat export ZIP schema v3**（`manifest.json`、`chat_session_index.json` 与 `chat_sessions/<id>.json`），不是 dsh-neotui JSON/JSONL 事件日志转换器；需要先由调用方生成兼容的 v3 ZIP，输入事件不会被自动转换。Host 会为每条导入对话建立一个短命 Agent 并运行 Session/Agent 创建与销毁 lifecycle（含已挂载的 setup/listeners），但导入只写入 seed history，**不会发送 prompt，也不会发起模型推理请求**。该安全说明不代表“完全不启动 Agent”或“完全不加载工具注册”。
 
 ## 开发、验证和发布顺序
 

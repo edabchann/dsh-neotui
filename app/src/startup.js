@@ -24,6 +24,9 @@ function tuiCommand() {
     .option("--session <id>", "open this session on start")
     .option("--local-workspace", "allow local Git and editor access to the attached Host workspace")
     .option("--incognito", "do not persist local input history and drafts")
+    .option("--plain", "disable mouse and terminal image protocols")
+    .option("--no-mouse", "disable terminal mouse input")
+    .option("--no-image", "disable Kitty/chafa terminal image previews")
     .option("--cwd <path>", "working directory for sessions created from the TUI")
     .option("--attach <url-or-port>", "use an existing Host for sessions; the local profile must still be compatible")
     .option("--token <token>", "Host token for --attach (prefer DSH_TUI_TOKEN to keep it out of shell history)")
@@ -49,6 +52,9 @@ export function apply(ctx) {
     ctx.provide(TUI_STARTUP_SERVICE, {
       localWorkspace: options.localWorkspace === true,
       incognito: options.incognito === true,
+      plain: options.plain === true,
+      noMouse: options.mouse === false,
+      noImage: options.image === false,
       ...(options.host !== undefined ? { host: options.host } : {}),
       ...(options.port !== undefined ? { port: Number(options.port) } : {}),
       ...(options.session !== undefined ? { session: options.session } : {}),

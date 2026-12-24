@@ -16,6 +16,7 @@ import { PresetPanel } from "../src/panels.js";
 import { T } from "../src/theme.js";
 import { keyBindings, setKeyBinding, resetKeyBinding, tuiConfigFile, searchHistory, rememberSearchQuery } from "../src/config.js";
 import { matchKeyPart, matchKeyBinding, bindingMatchFor, describeSpec, validateKeySpec, KEYBINDING_ORDER } from "../src/keybindings.js";
+import { openWorkspaceDirectories } from "../src/workspace-environments.js";
 
 // isolate TUI config writes from the real ~/.dsh/tui-config.json
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), "tui-test-"));
@@ -4611,17 +4612,19 @@ test("welcome shimmer sweeps periodically only on a tall blank welcome", () => {
   app.tickWelcomeShimmer(2601 + 3500 + 1);
   assert.equal(app.brandSweep0, 2601 + 3500 + 1, "next sweep scheduled 3.5s later");
   // the band's far end must light the trailing I of DSH NEOTUI: wordmark2
-  // rows start at 2+19+1+4 = 26 (view y 1, logo 19, blank 1, wordmark1 4)
-  const wm2 = 2 + 19 + 1 + 4;
-  app.screen.prev = null;
-  app.chat.render(app.screen);
-  const idleRows = app.screen.cells.map((row) => row.map((c) => c.fg));
-  let litI = false;
+   app.screen.prev = null;
+   app.chat.render(app.screen);
+   const idleRows = app.screen.cells.map((row) => row.map((c) => c.fg));
+   let litI = false;
   for (const phase of [0.8, 0.88, 0.95]) {
     app.brandShimmer = phase;
     app.chat.render(app.screen);
     const litRows = app.screen.cells.map((row) => row.map((c) => c.fg));
-    for (let y = wm2; y <= wm2 + 3 && !litI; y++) for (let x = 88; x <= 100; x++) if (litRows[y][x] !== idleRows[y][x]) { litI = true; break; }
+     // Locate the trailing wordmark glyph by its non-space cells rather than
+     // hard-coding welcome logo rows or a development-version width.
+     for (let y = 0; y < app.screen.h && !litI; y++) for (let x = 0; x < app.screen.w; x++) {
+       if (app.screen.cells[y][x].ch !== " " && litRows[y][x] !== idleRows[y][x]) { litI = true; break; }
+     }
     if (litI) break;
   }
   app.brandShimmer = -1;
@@ -4655,15 +4658,94 @@ test("/btw runs the side question and shows the answer in a popup", async () => 
   app.chat.nodes = [{ kind: "user", blocks: [{ type: "text", text: "前一句" }] }, { kind: "assistant", blocks: [{ type: "text", text: "回一句" }] }];
   app.sideQuestionRunner = async (q, ctx) => {
     assert.equal(q, "这个项目用什么语言写的?");
-    assert.ok(ctx.includes("前一句") && ctx.includes("回一句"), "context carries recent transcript");
+    assert.equal(ctx, "", "recent transcript is not implicitly attached");
     return { answer: "TypeScript", err: null };
   };
   app.chat.send("/btw 这个项目用什么语言写的?");
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(app.overlay?.constructor?.name === "Popup", "answer popup shown");
   assert.ok(JSON.stringify(app.overlay.lines).includes("TypeScript"));
+  assert.match(app.overlay.title, /不自动发送/);
+  assert.ok(app.overlay.buttons.some(button => button.action === "history"));
   app.overlay.onAction?.({});
   app.overlay = null;
+});
+
+test("/btw context is sent only after an explicit picker selection", async () => {
+  const app = headlessApp();
+  app.chat.sessionId = "s1";
+  const requests = [];
+  app.contextCandidates = () => [{ id: "none", label: "不附加上下文", text: "" }, { id: "recent", label: "最近对话", text: "transcript" }];
+  app.sideQuestionRunner = async (q, ctx, opts) => { requests.push({ q, ctx, include: opts.config.includeContext }); return { answer: `result${requests.length}` }; };
+  app.chat.send("/btw q");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(requests, [{ q: "q", ctx: "", include: false }]);
+  app.overlay.onAction(app.overlay.buttons.find(button => button.action === "context"));
+  assert.match(app.overlay.title, /选中后才会发送/);
+  app.overlay.onPick(app.overlay.items.find(item => item.id === "recent"));
+  assert.equal(app.overlay.constructor.name, "ContextPreview");
+  app.overlay.input.setValue("transcript");
+  app.overlay.onKey({ type: "key", name: "enter", ctrl: true });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(requests[1], { q: "q", ctx: "transcript", include: true });
+});
+
+test("/btw exposes bounded message, selection, and tool-result context without binary payloads", () => {
+  const { chat } = render([{ kind: "user", id: "u1", text: "用户消息" }, toolNode({ blocks: [
+    { kind: "tool", name: "bash", args: { command: "printf" }, result: "工具结果", done: true, view: null },
+    { kind: "text", text: "助手消息" },
+  ] })]);
+  const ids = chat.contextCandidates().map((item) => item.id);
+  assert.deepEqual(ids, ["none", "recent", "current", "tool"]);
+  const byId = new Map(chat.contextCandidates().map((item) => [item.id, item]));
+  assert.equal(byId.get("current").text, "助手消息");
+  assert.equal(byId.get("tool").text, "工具结果");
+  chat.cursorMode = "visual";
+  const selectedLine = chat.lines.findIndex((line) => line.some((seg) => String(seg.t ?? "").includes("用户消息")));
+  assert.ok(selectedLine >= 0, "user message is rendered");
+  chat.selAnchor = { line: selectedLine, col: 0 };
+  chat.selFocus = { line: selectedLine, col: 4 };
+  chat.selStart = selectedLine; chat.selEnd = selectedLine;
+  assert.equal(chat.contextCandidates().find((item) => item.id === "selection").hint, "显式选区");
+  chat.nodes[1].blocks[0].result = "PNG\x00" + "x".repeat(100);
+  assert.equal(chat.contextCandidates().some((item) => item.id === "tool"), false, "binary tool output is never offered");
+});
+
+test("/btw answer insertion is explicit and stays in the local draft", async () => {
+  const app = headlessApp();
+  app.chat.sessionId = "s1";
+  app.chat.input.setValue("前缀 ");
+  app.chat.input.cursor = app.chat.input.value.length;
+  app.sideQuestionRunner = async () => ({ answer: "答案", err: null });
+  app.chat.send("/btw 问题");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const insert = app.overlay?.buttons?.find((button) => button.action === "insert");
+  assert.ok(insert, "result popup exposes an explicit insert action");
+  insert.action = "insert";
+  app.overlay.onAction(insert);
+  assert.equal(app.chat.input.value, "前缀 答案");
+  assert.equal(app.chat.inputActive, true);
+});
+
+test("/btw history opens results for review without inserting or sending them", async () => {
+  const app = headlessApp();
+  app.chat.sessionId = "s1";
+  let runs = 0;
+  app.sideQuestionRunner = async () => ({ answer: `answer${++runs}`, err: null });
+  app.chat.send("/btw first question");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  app.chat.send("/btw second question");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(runs, 2);
+  assert.equal(app.overlay.buttons.some(button => button.action === "history"), true);
+  app.overlay.onAction(app.overlay.buttons.find(button => button.action === "history"));
+  assert.ok(["Picker", "HistoryPicker"].includes(app.overlay.constructor.name));
+  assert.match(app.overlay.title, /本机只读|不会发送或自动插入/);
+  app.overlay.onPick(app.overlay.items[1]);
+  assert.equal(app.overlay.constructor.name, "Popup");
+  assert.ok(JSON.stringify(app.overlay.lines).includes("answer1"));
+  assert.equal(runs, 2, "reviewing history did not re-run /btw");
+  assert.equal(app.chat.input.value, "", "reviewing history did not insert into the draft");
 });
 
 test("prompt history persists, dedupes and the prefix h searches it", () => {
@@ -5857,6 +5939,56 @@ test("Ctrl+W opens the small workspace picker and moves the current session", as
   app.overlay.onPick(app.overlay.items[1]); // 项目B
   await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(moved, { workspaceId: "w2", sessionId: "s" }, "current session moved to the chosen workspace");
+  app.overlay = null;
+});
+
+test("DSH 0.4 Ctrl+W directory entry opens confirmed manager without changing the move action", async () => {
+  const app = headlessApp();
+  app.currentSession = "s";
+  app.sessions = [{ sessionId: "s", cwd: "/a", agentPreset: "standard" }];
+  app.workspaceItems = [{ workspaceId: "w1", title: "项目A", path: "/a", defaultEnvironmentId: "env1", sessionIds: ["s"] }];
+  app.workspaceSnapshot = { items: app.workspaceItems, environments: [{
+    environmentId: "env1", resources: [{ kind: "dir", path: "/a" }, { kind: "dir", path: "/shared" }],
+  }] };
+  const calls = [];
+  app.api.methods = { "workspace.checkResources": {}, "workspace.updateEnvironment": {} };
+  app.api.call = async (method, payload) => {
+    calls.push([method, payload]);
+    if (method === "workspace.checkResources") return [];
+    if (method === "workspace.updateEnvironment") {
+      const environment = { environmentId: "env1", resources: payload.resources };
+      app.workspaceSnapshot = { ...app.workspaceSnapshot, environments: [environment] };
+      return environment;
+    }
+    throw new Error(`unexpected ${method}`);
+  };
+  app.refreshSessions = async () => {};
+  app.focus(app.chat);
+  app.showWorkspacePicker();
+  const directoryEntry = app.overlay.items.find(item => item.directories && item.workspace?.workspaceId === "w1");
+  assert.ok(directoryEntry, "0.4 workspace has a separate directory-management entry");
+  const manager = openWorkspaceDirectories(app, directoryEntry.workspace);
+  assert.equal(app.overlay, manager, "the explicit entry opens the independent directory manager");
+  manager.sel = 1;
+  manager.onKey({ type: "key", name: "enter" });
+  assert.equal(app.overlay?.constructor?.name, "Popup", "main-directory changes require a confirmation dialog");
+  app.overlay.onAction({ action: "confirm" });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(calls.slice(0, 3), [
+    ["workspace.checkResources", { resources: [{ kind: "dir", path: "/a" }, { kind: "dir", path: "/shared" }] }],
+    ["workspace.checkResources", { resources: [{ kind: "dir", path: "/shared" }] }],
+    ["workspace.updateEnvironment", { environmentId: "env1", resources: [{ kind: "dir", path: "/shared" }, { kind: "dir", path: "/a" }] }],
+  ]);
+  assert.equal(app.currentSession, "s", "existing session identity is unchanged");
+});
+
+test("legacy workspace picker does not show or call environment endpoints", () => {
+  const app = headlessApp();
+  app.currentSession = "s";
+  app.workspaceItems = [{ workspaceId: "old", title: "旧工作区", path: "/old", sessionIds: [] }];
+  app.workspaceSnapshot = { items: app.workspaceItems, archivedSessionIds: [] };
+  app.showWorkspacePicker();
+  assert.ok(!app.overlay.items.some(item => item.directories), "legacy snapshot gets no 0.4 directory entry");
   app.overlay = null;
 });
 

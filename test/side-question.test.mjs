@@ -29,10 +29,8 @@ test("/btw defaults to the current Host model and streams only visible text", as
   assert.deepEqual(deltas, ["甲", "乙"]);
   assert.equal(input.provider, selection.provider);
   assert.equal(input.model, selection.model);
-  assert.equal(input.messages.length, 2);
-  assert.ok(input.messages[0].content[0].text.endsWith("文".repeat(6000)));
-  assert.ok(!input.messages[0].content[0].text.includes("头"));
-  assert.deepEqual(input.messages[1], { role: "user", content: [{ type: "text", text: "问题" }] });
+  assert.equal(input.messages.length, 1);
+  assert.deepEqual(input.messages[0], { role: "user", content: [{ type: "text", text: "问题" }] });
   assert.match(input.system, /NO tools/);
   assert.equal(input.tools, undefined);
   assert.equal(input.sessionId, undefined);

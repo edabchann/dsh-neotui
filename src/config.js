@@ -91,7 +91,7 @@ export function prefixKeys() {
 }
 
 const privacyDefaults = {
-  promptHistory: true, searchHistory: true, perWorkspace: false,
+  promptHistory: true, searchHistory: true, sideQuestionHistory: false, perWorkspace: false,
   incognito: false, persistDrafts: false,
 };
 
@@ -167,10 +167,11 @@ export function rememberSearchQuery(query, workspace) {
   return !!remember("searchHistory", query, workspace);
 }
 
-const localKinds = new Set(["drafts", "layout", "sessions"]);
+const localKinds = new Set(["drafts", "layout", "sessions", "sideQuestionHistory"]);
 function stateFile(kind) { return join(dirname(tuiConfigFile()), `tui-${kind}.json`); }
 function allowed(kind, settings) {
-  return localKinds.has(kind) && !settings.incognito && (kind !== "drafts" || settings.persistDrafts);
+  return localKinds.has(kind) && !settings.incognito && (kind === "drafts" ? settings.persistDrafts
+    : kind === "sideQuestionHistory" ? settings.sideQuestionHistory : true);
 }
 
 /** Pass null as key for the complete snapshot. Drafts are text only, opt-in. */
@@ -211,10 +212,10 @@ export function saveLocalState(kind, key, value) {
 /** Explicit erasure is allowed even with recording disabled. When workspace
  *  is omitted, include inactive scopes; session drafts have no workspace key. */
 export function clearHistory(kind = "all", workspace) {
-  if (!["all", "prompt", "search", "drafts"].includes(kind)) return false;
-  if (kind === "drafts" && workspace !== undefined) return false;
+  if (!["all", "prompt", "search", "drafts", "sideQuestionHistory"].includes(kind)) return false;
+  if (["drafts", "sideQuestionHistory"].includes(kind) && workspace !== undefined) return false;
   return withLocalLock(tuiConfigFile(), () => {
-    if (kind !== "drafts") {
+    if (["all", "prompt", "search"].includes(kind)) {
       const file = tuiConfigFile();
       const cfg = readObject(file);
       const scopes = workspace === undefined ? [cfg, ...Object.values(cfg.workspaceHistory ?? {})] : [historyScope(cfg, workspace)];
@@ -226,9 +227,12 @@ export function clearHistory(kind = "all", workspace) {
       writeObject(file, cfg);
       reloadTuiConfig();
     }
-    if (workspace === undefined && (kind === "all" || kind === "drafts")) {
-      try { unlinkSync(stateFile("drafts")); }
-      catch (e) { if (e.code !== "ENOENT") throw e; }
+    if (workspace === undefined && (kind === "all" || kind === "drafts" || kind === "sideQuestionHistory")) {
+      const kinds = kind === "all" ? ["drafts", "sideQuestionHistory"] : [kind];
+      for (const localKind of kinds) {
+        try { unlinkSync(stateFile(localKind)); }
+        catch (e) { if (e.code !== "ENOENT") throw e; }
+      }
     }
     return true;
   });

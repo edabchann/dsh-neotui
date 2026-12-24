@@ -39,7 +39,7 @@ class MockChat(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def check_form(fx, port, token, _deltas, protocol):
+def check_form(fx, port, token, _deltas, protocol, _history_endpoint="session/page"):
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), MockChat) as mock:
         mock.keys = []
         threading.Thread(target=mock.serve_forever, daemon=True).start()
@@ -63,5 +63,6 @@ if __name__ == '__main__':
     parser.add_argument('--previous', action='store_true', help='verify 0.2 instead of 0.3')
     args = parser.parse_args()
     compat = runpy.run_path(str(ROOT / 'test/compat-previous.py'))
-    cli = compat['cli_version'](args.cli, '0.2' if args.previous else '0.3')
+    generations = ('0.2',) if args.previous else ('0.3', '0.4')
+    cli = compat['cli_version'](args.cli, generations)
     compat['check'](*cli, '0.1.5' if args.previous else '0.3', run_scenario=check_form)

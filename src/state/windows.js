@@ -41,20 +41,60 @@ export function layoutKey(app) {
   return localKey(app, app.launchCwd ?? process.cwd());
 }
 
-export function storeLayout(app) {
+function layoutSnapshot(app) {
   const save = node => node?.type === 'split'
     ? { type:'split', dir:node.dir, ratio:node.ratio, a:save(node.a), b:save(node.b) }
     : { type:'leaf', kind:node.kind, id:node.id, sessionId:node.sessionId, mainTab:node.mainTab,
         scroll:node===app.lastMainLeaf ? app.chat.view.scrollY : node.scroll,
         follow:node===app.lastMainLeaf ? app.chat.view.follow : node.follow };
-  return saveLocalState('layout',layoutKey(app),{
+  return {
     version:1, current:app.currentSession, sidebar:app.sidebarWanted, width:app.sidebarWidth,
     tree:app.winTree ? save(app.winTree) : null, active:app.lastMainLeaf?.id,
-  });
+    savedAt: Date.now(),
+  };
 }
 
-export function readLayout(app) {
-  const data = loadLocalState('layout',layoutKey(app));
+function validLayoutName(name) {
+  if (typeof name !== 'string') return null;
+  const value = name.trim();
+  return value.length > 0 && value.length <= 64 && !/[\u0000-\u001f\u007f]/u.test(value) ? value : null;
+}
+
+function namedLayoutKey(app, name) {
+  const value = validLayoutName(name);
+  if (!value) return null;
+  return `${layoutKey(app)}:named:${value}`;
+}
+
+export function storeLayout(app) {
+  return saveLocalState('layout',layoutKey(app),layoutSnapshot(app));
+}
+
+/** Save a separately named layout; the legacy unnamed layout remains intact. */
+export function storeNamedLayout(app, name) {
+  const key = namedLayoutKey(app, name);
+  return key ? saveLocalState('layout', key, layoutSnapshot(app)) : false;
+}
+
+/** Return named layouts visible to the current Host/path scope, newest first. */
+export function listNamedLayouts(app) {
+  const prefix = `${layoutKey(app)}:named:`;
+  const values = loadLocalState('layout', null, {});
+  return Object.entries(values ?? {})
+    .filter(([key, value]) => key.startsWith(prefix) && value?.version === 1)
+    .map(([key, value]) => ({ name: key.slice(prefix.length), savedAt: Number(value.savedAt) || 0, current: value.current }))
+    .sort((a, b) => b.savedAt - a.savedAt || a.name.localeCompare(b.name));
+}
+
+export function deleteNamedLayout(app, name) {
+  const key = namedLayoutKey(app, name);
+  return key ? saveLocalState('layout', key, null) : false;
+}
+
+export function readLayout(app, name = undefined) {
+  const key = name === undefined ? layoutKey(app) : namedLayoutKey(app, name);
+  if (!key) return null;
+  const data = loadLocalState('layout',key);
   if (data?.version !== 1) return null;
   const ids = new Set(app.sessions.map(s=>s.sessionId));
   const used = new Set();
@@ -72,8 +112,9 @@ export function readLayout(app) {
       scroll:Math.max(0,Number(node.scroll)||0), follow:node.follow !== false };
   };
   const main = validate(data.tree?.b);
-  if (!main && !ids.has(data.current)) return null;
-  return { ...data, current:main && !used.has(data.current) ? used.values().next().value : data.current,
+  const requestedCurrent = name === undefined ? data.current : data.current;
+  if (!main && !ids.has(requestedCurrent)) return null;
+  return { ...data, current:main && !used.has(requestedCurrent) ? used.values().next().value : requestedCurrent,
     tree:main ? {type:'split',dir:'right',a:{type:'leaf',kind:'list',id:'list'},b:main} : null };
 }
 
@@ -99,6 +140,9 @@ export class WindowViews {
     void app.api.call('session.history',{sessionId:id,maxMessages:80}).then(history=>{
       if (leaf.sessionId !== id || this.#cache.get(leaf)!==entry || leaf===app.lastMainLeaf) return;
       entry.nodes=this.decode(history.events ?? [],app.log); entry.lines=null;
+      // A restored inactive pane can have a manual scroll saved before its
+      // read-only snapshot is fetched. Apply that offset after lines exist.
+      if (leaf.follow === false) entry.offset = Math.min(Math.max(0, leaf.scroll ?? 0), Math.max(0, entry.nodes.length));
     }).catch(()=>{ entry.stale=true; }).finally(()=>{ entry.pending=false; app.redraw(); });
   }
   scroll(leaf, delta) {

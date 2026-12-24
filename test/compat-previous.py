@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise the checkout's standalone client against a real 0.2 Web Host.
+"""Exercise the checkout's standalone client against real 0.2/0.3/0.4 Web Hosts.
 
-Optionally run the identical scenario against a 0.3 control. No TUI bundle is
-installed on either Host. See docs/compatibility.md for the tested versions.
+No TUI bundle is installed on these Hosts. See docs/compatibility.md for the
+tested versions and the session history endpoint selected for each generation.
 """
 import argparse
 import importlib.util
@@ -20,13 +20,15 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def cli_version(path, generation):
+def cli_version(path, generations):
     cli = Path(path).expanduser().resolve(strict=True)
     manifest = json.loads((cli.parents[1] / "package.json").read_text(encoding="utf-8"))
     version = manifest["version"]
-    if (manifest.get("name") != "@deepseek-ai/dsh" or not version.startswith(generation + ".")
+    if isinstance(generations, str):
+        generations = (generations,)
+    if (manifest.get("name") != "@deepseek-ai/dsh" or not any(version.startswith(generation + ".") for generation in generations)
             or cli != cli.parents[1] / manifest["bin"]["dsh"] or not os.access(cli, os.X_OK)):
-        raise ValueError(f"expected an executable @deepseek-ai/dsh {generation}.x lib/bin.js; got {cli} ({version})")
+        raise ValueError(f"expected an executable @deepseek-ai/dsh {' or '.join(generations)}.x lib/bin.js; got {cli} ({version})")
     return str(cli), version
 
 
@@ -37,7 +39,7 @@ def session(fx, port, token, sid):
     return items[0]
 
 
-def scenario(fx, port, token, deltas, protocol):
+def scenario(fx, port, token, deltas, protocol, history_endpoint="session/page"):
     def marker():
         return secrets.token_hex(4).upper()
 
@@ -107,7 +109,7 @@ def scenario(fx, port, token, deltas, protocol):
         if time.monotonic() >= deadline:
             raise RuntimeError("client-submitted turn never settled")
         time.sleep(0.25)
-    page = fx.api_session(port, token, "session/page", {"request": {
+    page = fx.api_session(port, token, history_endpoint, {"request": {
         "address": {"kind": "session", "sessionId": sid},
         "throughSeq": item["projections"]["asOfSeq"], "maxMessages": 60,
     }})
@@ -123,7 +125,7 @@ def scenario(fx, port, token, deltas, protocol):
     print("  PASS one persisted user prompt + assistant answer, alternate screen restored")
 
 
-def check(cli, version, protocol, *, run_scenario=scenario):
+def check(cli, version, protocol, *, run_scenario=scenario, history_endpoint="session/page"):
     print(f"DSH {version} · standalone --attach")
     with tempfile.TemporaryDirectory(prefix="neotui-compat-") as tmp, patch.dict(os.environ, {
         "HOME": tmp, "TMPDIR": tmp, "TERM": "xterm-256color", "LANG": "C.UTF-8",
@@ -148,7 +150,7 @@ def check(cli, version, protocol, *, run_scenario=scenario):
             if host is None:
                 raise RuntimeError(f"private DSH {version} Web Host failed to boot")
             try:
-                run_scenario(fx, port, token, deltas, protocol)
+                run_scenario(fx, port, token, deltas, protocol, history_endpoint)
             finally:
                 host.terminate()
                 try:
@@ -168,6 +170,7 @@ if __name__ == "__main__":
     parser.add_argument("--previous-cli", default=os.environ.get("DSH_TUI_PREVIOUS_CLI"),
                         help="DSH 0.2.x lib/bin.js (or set DSH_TUI_PREVIOUS_CLI)")
     parser.add_argument("--current-cli", help="also test this 0.3.x lib/bin.js")
+    parser.add_argument("--next-cli", help="also test this 0.4.x lib/bin.js")
     args = parser.parse_args()
     if not args.previous_cli:
         parser.error("provide --previous-cli or DSH_TUI_PREVIOUS_CLI; no implicit PATH fallback")
@@ -175,3 +178,5 @@ if __name__ == "__main__":
     check(*cli_version(args.previous_cli, "0.2"), "0.1.5")
     if args.current_cli:
         check(*cli_version(args.current_cli, "0.3"), "0.3")
+    if args.next_cli:
+        check(*cli_version(args.next_cli, "0.4"), "0.3", history_endpoint="session/events")

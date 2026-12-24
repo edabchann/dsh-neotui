@@ -4,6 +4,7 @@ import { T } from "./theme.js";
 import {
   clearHistory, privacySettings, promptHistory, savePrivacySettings, searchHistory,
 } from "./config.js";
+import { clearSideQuestionMemory } from "./side-question-history.js";
 
 const rows = [
   { key: "incognito", label: "本机无痕模式", hint: "暂停历史、草稿、布局及会话标记的本机读写；不影响 Host。" },
@@ -15,6 +16,8 @@ const rows = [
   { kind: "search", label: "清除搜索历史", hint: "清除当前范围的本机搜索记录，不影响 Host 会话。" },
   { kind: "drafts", label: "清除全部磁盘草稿", hint: "仅删除本机磁盘上的文本草稿，不清空正在编辑的文字。" },
   { kind: "all", label: "清除所有历史和磁盘草稿", hint: "包括共享和所有工作区的记录。保留布局、会话标记及 Host 数据。" },
+  { key: "sideQuestionHistory", label: "保存 /btw 侧问结果", hint: "默认仅保存在当前进程内存；开启后最多保存 20 条问答明文到本机，不外发历史。" },
+  { kind: "sideQuestionHistory", label: "清除 /btw 侧问结果", hint: "清除本机保存的侧问结果及当前进程内存副本。" },
 ];
 
 /** Modal overlay. The app owns focus and routes all events until closeOverlay. */
@@ -78,6 +81,7 @@ export class PrivacyPanel extends Widget {
     const ok = key ? savePrivacySettings({ [key]: !privacySettings()[key] }) : clearHistory(kind, workspace);
     this.message = ok ? (key ? "设置已保存。" : "已清除。") : "操作失败，请检查本机文件权限或配置格式。";
     if (ok) {
+      if (kind === "sideQuestionHistory" || kind === "all" || key === "incognito") clearSideQuestionMemory();
       if (this.app.onPrivacyChange) this.app.onPrivacyChange({ key, kind, workspace });
       else PrivacyPanel.refreshHistory(this.app, this.workspace);
     }

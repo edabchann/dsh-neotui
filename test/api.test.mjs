@@ -265,6 +265,58 @@ test("session.history beforeSeq pages backwards using the caller's cut", async (
   assert.deepEqual(history, { events: [], hasMore: false });
 });
 
+test("0.3 modern Hosts prefer session/events for paged history", async () => {
+  const { calls, fetchImpl } = harness({ result: () => ({ ok: true, value: {
+    records: [{ type: "event", event: { type: "user/message", seq: 4 } }], hasMore: true,
+  } }) });
+  const api = new Api({ protocol: PROTOCOL_030, fetchImpl, webSocket: null });
+  const history = await api.call("session.history", { sessionId: "s1", beforeSeq: 8, maxMessages: 12 });
+  assert.equal(wire(calls[0]), "session/events");
+  assert.deepEqual(args(calls[0]), { request: {
+    address: { kind: "session", sessionId: "s1" }, throughSeq: 8, beforeSeq: 8, maxMessages: 12,
+  } });
+  assert.deepEqual(history, { events: [{ type: "event", event: { type: "user/message", seq: 4 } }], hasMore: true });
+  api.close();
+});
+
+test("0.3.0-rc.2 falls back once from an unclaimed session/events endpoint", async () => {
+  const { calls, fetchImpl } = harness({ result: call => wire(call) === "session/events"
+    ? { ok: false, error: { code: "gateway/lookup-not-found", message: "unclaimed" } }
+    : { ok: true, value: { records: [], hasMore: false } } });
+  const api = new Api({ protocol: PROTOCOL_030, fetchImpl, webSocket: null });
+  const payload = { sessionId: "s1", beforeSeq: 5, maxMessages: 20 };
+  await api.call("session.history", payload);
+  await api.call("session.history", payload);
+  assert.deepEqual(calls.map(wire), ["session/events", "session/page", "session/page"]);
+  api.close();
+});
+
+test("0.4 workspace environment methods translate flat requests and unwrap results", async () => {
+  const environment = {
+    environmentId: "env-1",
+    resources: [{ kind: "dir", path: "/main" }, { kind: "dir", path: "/shared" }],
+    createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z",
+  };
+  const unavailable = [{ kind: "dir", path: "/missing" }];
+  const { calls, fetchImpl } = harness({ result: call => wire(call) === "workspace/updateEnvironment"
+    ? { ok: true, value: { environment } }
+    : { ok: true, value: { unavailable } } });
+  const api = new Api({ protocol: PROTOCOL_030, fetchImpl, webSocket: null });
+
+  assert.deepEqual(await api.call("workspace.updateEnvironment", {
+    environmentId: "env-1", resources: environment.resources,
+  }), environment);
+  assert.deepEqual(await api.call("workspace.checkResources", { resources: [
+    { kind: "dir", path: "/main" }, { kind: "dir", path: "/missing" },
+  ] }), unavailable);
+  assert.deepEqual(calls.map(wire), ["workspace/updateEnvironment", "workspace/checkResources"]);
+  assert.deepEqual(args(calls[0]), { request: { environmentId: "env-1", resources: environment.resources } });
+  assert.deepEqual(args(calls[1]), { request: { resources: [
+    { kind: "dir", path: "/main" }, { kind: "dir", path: "/missing" },
+  ] } });
+  api.close();
+});
+
 test('cache snapshot uses the exact inclusive session cut and aborts without opening a follower', async () => {
   const { calls, fetchImpl } = harness({ result: () => ({ ok: true, value: { records: [{ event: { seq: 20 } }] } }) });
   const api = new Api({ protocol: PROTOCOL_030, fetchImpl, webSocket: null });
@@ -629,6 +681,26 @@ test("0.3 shares one operator mux for history, jobs and queue, and renews it aft
   assert.equal(FakeSocket.instances.length, 2);
   assert.equal(FakeSocket.instances[1].options.headers.cookie, "peer=2");
   assert.equal(FakeSocket.instances[1].sent.filter(m => m.endpoint === "job/list").length, 1);
+});
+
+test("Api can opt into sanitized in-memory Remote recording without retaining auth details", async t => {
+  const { FakeSocket } = muxHarness();
+  const { createReplayRecorder } = await import("../src/transport/replay.js");
+  const recorder = createReplayRecorder({ enabled: true, maxEvents: 20 });
+  const api = new Api({ protocol: PROTOCOL_030, token: "secret-token", webSocket: FakeSocket, replayRecorder: recorder,
+    fetchImpl: async () => new Response(null, { status: 302, headers: { location: "/api/remote.mux", "set-cookie": "peer=secret-cookie; HttpOnly" } }),
+  });
+  t.after(() => api.close());
+  api.connectMux();
+  await new Promise(resolve => setImmediate(resolve));
+  const socket = FakeSocket.instances[0];
+  socket.item(socket.streamOf("$events"), { type: "ready", clientId: "private-client" });
+  await new Promise(resolve => setImmediate(resolve));
+  const recording = recorder.snapshot();
+  assert.ok(recording.events.some(event => event.direction === "outbound" && event.frame.endpoint === "$events"));
+  assert.ok(recording.events.some(event => event.direction === "inbound" && event.frame.type === "item"), JSON.stringify(recording));
+  assert.doesNotMatch(JSON.stringify(recording), /secret-token|secret-cookie|private-client/);
+  assert.ok(recording.events.every(event => event.frame.streamId));
 });
 
 test("0.1.5 mux subscribes $events + session/control with an empty args object", async () => {

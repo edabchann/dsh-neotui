@@ -36,6 +36,9 @@ export function launchTui(opts = {}) {
   const term = new Term({
     output: process.stdout,
     kitty: detectKitty(),
+    plain: opts.plain ?? process.env.DSH_TUI_PLAIN === "1",
+    noMouse: opts.noMouse ?? process.env.DSH_TUI_NO_MOUSE === "1",
+    noImage: opts.noImage ?? (process.env.DSH_TUI_NO_IMAGE === "1" || process.env.DSH_TUI_NO_KITTY === "1"),
     onEvent: (ev) => app.onEvent(ev),
     onResize: (w, h) => app.resize(w, h),
   });

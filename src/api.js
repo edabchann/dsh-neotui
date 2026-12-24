@@ -1,7 +1,7 @@
 // api.js — DeepSeek Harness wire client: unary RPC over HTTP POST, live frames
 // over a WebSocket, responses over /api/respond (legacy) or $events/result (0.1.5).
 //
-// Three host generations are supported behind one legacy call surface so every
+// Multiple Host generations are supported behind one legacy call surface so every
 // existing caller (and the unit tests that stub `app.api.call`) stays unchanged:
 //
 //   legacy (the pre-0.1.2 dotted surface this client was written against)
@@ -16,7 +16,7 @@
 //                translated back into the legacy frame vocabulary below
 //     respond  → POST /api/$events/result {args:{clientId, eventId, outcome}}
 //
-//   DSH 0.3 uses the same RPC envelopes but an operator Peer owns exactly one
+//   DSH 0.3/0.4 use the same RPC envelopes but an operator Peer owns exactly one
 //   mux, and binary results arrive in multipart/form-data responses.
 // The callers keep speaking the legacy surface: the dotted method name plus the
 // flat request body. Everything below translates that into a modern call.
@@ -34,6 +34,7 @@
 
 import { ApiError, discardBody, withDeadline } from "./transport/http.js";
 import { WorkspaceFeed } from "./transport/workspaces.js";
+import { createRecordingWebSocket } from "./transport/replay.js";
 export { ApiError };
 
 const DEFAULT_BASE = "http://127.0.0.1:3080";
@@ -331,6 +332,19 @@ export const METHODS_015 = {
 const METHODS_030 = {
   ...METHODS_015,
   "workspace.list": { invoke: api => api.listWorkspaces() },
+  // DSH 0.4 environment endpoints. Keep their request/response envelopes
+  // behind the same flat legacy surface used by the TUI; older Hosts never
+  // receive these calls unless the 0.4 environment UI is available.
+  "workspace.updateEnvironment": {
+    wire: "workspace/updateEnvironment",
+    args: (p) => ({ request: dense({ environmentId: p?.environmentId, resources: p?.resources }) }),
+    result: (value) => value?.environment ?? value,
+  },
+  "workspace.checkResources": {
+    wire: "workspace/checkResources",
+    args: (p) => ({ request: dense({ resources: p?.resources }) }),
+    result: (value) => value?.unavailable ?? [],
+  },
   "llm.models": { ...METHODS_015["llm.models"], wire: "models/catalog" },
   "host.openPath": { ...METHODS_015["host.openPath"], wire: "desktopFiles/open" },
   "subagent.list": {
@@ -591,6 +605,7 @@ export class Api {
     timeoutMs = 30_000,
     connectTimeoutMs = 10_000,
     webSocket: WebSocketImpl = globalThis.WebSocket,
+    replayRecorder = undefined,
     fetchImpl = globalThis.fetch?.bind(globalThis),
   } = {}) {
     this.setBase(base, token);
@@ -599,7 +614,13 @@ export class Api {
     this.onHostFrame = onHostFrame;
     this.onStateChange = onStateChange;
     this.onDegrade = onDegrade;
-    this.WebSocketImpl = WebSocketImpl;
+    // Recording is opt-in and in-memory. URL/options remain owned by the Host
+    // connection path and never enter the recorder. Tests/replay fixtures can
+    // still inject their own WebSocket implementation without a recorder.
+    this.replayRecorder = replayRecorder ?? null;
+    this.WebSocketImpl = replayRecorder && WebSocketImpl
+      ? createRecordingWebSocket(WebSocketImpl, replayRecorder)
+      : WebSocketImpl;
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
     this.connectTimeoutMs = connectTimeoutMs;
@@ -641,6 +662,7 @@ export class Api {
   #authPromise;
   #configuredProtocol;
   #workspaceFeed;
+  #sessionEventsSupported;
   #authError = null;
   #authEpoch = 0;
   #life = new AbortController();
@@ -971,9 +993,9 @@ export class Api {
   /**
    * 0.1.5 replacement for `session.history` / `subagent.history`.
    *
-   * The legacy surface returned `{events, hasMore, projections?}`. In 0.1.5 the
-   * opening window comes from the `session/follow` stream (snapshot frame) and
-   * every older page from the unary `session/page` endpoint. A page needs an
+   * The legacy surface returned `{events, hasMore, projections?}`. The opening
+   * window comes from `session/follow`; older pages use `session/events` on newer
+   * Hosts and fall back to `session/page` for older 0.3 releases. A page needs an
    * inclusive `throughSeq` cut; for a backwards page the caller's `beforeSeq`
    * is itself a valid cut (`end = min(throughSeq + 1, beforeSeq)` = beforeSeq),
    * which keeps this stateless. The initial load has no cursor, so it uses the
@@ -989,9 +1011,21 @@ export class Api {
     const cut = payload.throughSeq ?? beforeSeq ?? cached;
     if (cut !== undefined) {
       try {
-        const page = await this.callModern("session/page", {
-          request: dense({ address, throughSeq: cut, beforeSeq, maxMessages }),
-        }, options);
+        const request = { request: dense({ address, throughSeq: cut, beforeSeq, maxMessages }) };
+        // DSH 0.3.0-rc.3 removed session/page in favor of session/events.
+        // Keep the older 0.3.0-rc.2 and 0.2 Host path: a current-generation
+        // Host gets one read-only probe, and only a 404 permits the old alias.
+        const endpoint = this.current && this.#sessionEventsSupported !== false ? "session/events" : "session/page";
+        let page;
+        try {
+          page = await this.callModern(endpoint, request, options);
+          if (endpoint === "session/events") this.#sessionEventsSupported = true;
+        } catch (error) {
+          const unclaimed = error?.status === 404 || error?.code === "gateway/lookup-not-found";
+          if (endpoint !== "session/events" || !unclaimed) throw error;
+          this.#sessionEventsSupported = false;
+          page = await this.callModern("session/page", request, options);
+        }
         return asHistory(page);
       } catch (error) {
         // The diagnostic reader must distinguish an incomplete scan from the

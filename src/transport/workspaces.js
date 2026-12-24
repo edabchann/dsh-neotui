@@ -19,6 +19,22 @@ function apply(snapshot, frame) {
     }
     case "remove":
       return { ...snapshot, items: items.filter(item => item.workspaceId !== frame.workspaceId) };
+    // DSH 0.4 includes environment metadata in the baseline and emits these
+    // frames before/alongside the Workspace upsert that changes its main path.
+    // The TUI currently displays only WorkspaceView.path, but must retain the
+    // projection and keep consuming later frames rather than treating these as
+    // a broken feed.
+    case "environment": {
+      const environment = frame.environment;
+      if (typeof environment?.environmentId !== "string" || !Array.isArray(environment.resources)) return snapshot;
+      const previous = snapshot.environments ?? [];
+      const index = previous.findIndex(row => row.environmentId === environment.environmentId);
+      const environments = index < 0 ? [...previous, environment] : previous.with(index, environment);
+      return { ...snapshot, environments };
+    }
+    case "environmentRemoved":
+      if (typeof frame.environmentId !== "string") return snapshot;
+      return { ...snapshot, environments: (snapshot.environments ?? []).filter(row => row.environmentId !== frame.environmentId) };
     case "order": {
       if (!Array.isArray(frame.workspaceIds)) return null;
       const rows = new Map(items.map(row => [row.workspaceId, row]));
@@ -30,7 +46,9 @@ function apply(snapshot, frame) {
     case "pinned":
       return Array.isArray(frame.pinnedSessionIds) ? { ...snapshot, pinnedSessionIds: frame.pinnedSessionIds } : null;
     default:
-      return null;
+      // Forward-compatible stream: ignore an unknown increment without
+      // discarding the last complete projection.
+      return snapshot;
   }
 }
 

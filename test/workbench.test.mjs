@@ -9,6 +9,7 @@ import { Popup } from '../src/widgets.js';
 import { T } from '../src/theme.js';
 import { CachePanel } from '../src/cache-panel.js';
 import { savePrivacySettings, clearHistory, loadLocalState, saveTuiConfig } from '../src/config.js';
+import { listNamedLayouts } from '../src/state/windows.js';
 
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(),'neotui-workbench-'));
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -214,6 +215,33 @@ test('global help renders outside the transcript and dismissed dialogs return ke
     for(let i=0;i<3 && (app.overlay || app.fullBuffer);i++)key(app,'escape');
     assert.ok(!app.overlay && !app.fullBuffer,cmd);assert.equal(app.focused,app.chat,cmd);
   }
+});
+
+test('long transcript render cache stays bounded and retains newest rows', async () => {
+  const app = await fixture();
+  const nodes = Array.from({ length: 1500 }, (_, i) => ({
+    kind: "system", id: `perf-${i}`, text: `cached diagnostic row ${i}`,
+  }));
+  app.chat.nodes = nodes;
+  app.chat.cache.clear();
+  app.chat.queueRebuild();
+  app.renderFrame();
+  assert.ok(app.chat.cache.size <= 1200, `cache has ${app.chat.cache.size} entries`);
+  assert.ok([...app.chat.cache.keys()].some(key => key.startsWith("1499|")), "newest transcript node remains cached");
+  assert.ok(![...app.chat.cache.keys()].some(key => key.startsWith("0|")), "oldest node was evicted first");
+});
+
+test('named layouts save, list, restore and delete without replacing the default layout', async () => {
+  const app = await fixture();
+  assert.equal(app.saveCurrentLayout(), true);
+  assert.equal(app.saveNamedLayout('review'), true);
+  assert.ok(listNamedLayouts(app).some(layout => layout.name === 'review'));
+  assert.equal(app.saveNamedLayout('bad\nname'), false);
+  assert.equal(await app.restoreLayout('review'), true);
+  assert.equal(app.currentSession, 'A');
+  assert.equal(app.deleteNamedLayout('review'), true);
+  assert.ok(!listNamedLayouts(app).some(layout => layout.name === 'review'));
+  assert.ok(await app.restoreLayout(), 'unnamed layout remains available after the named layout is deleted');
 });
 
 test('Host text and malformed hyperlinks cannot inject OSC or CSI sequences',()=>{

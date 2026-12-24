@@ -32,13 +32,20 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/host" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.2
           DSH_TUI_TEST_CLI="$RUNNER_TEMP/host/node_modules/.bin/dsh" npm run test:pty
+          npm install --prefix "$RUNNER_TEMP/host-04" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.4.0-alpha.1
+          DSH_TUI_TEST_CLI="$RUNNER_TEMP/host-04/node_modules/.bin/dsh" DSH_TUI_COMPAT_HISTORY=session/events npm run test:pty
       - name: Compare standalone attach to both generations
         if: matrix.node == '26.x'
         run: |
           npm install --prefix "$RUNNER_TEMP/previous" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
-          python3 test/compat-previous.py --previous-cli "$RUNNER_TEMP/previous/node_modules/@deepseek-ai/dsh/lib/bin.js" --current-cli "$RUNNER_TEMP/host/node_modules/@deepseek-ai/dsh/lib/bin.js"
+          npm install --prefix "$RUNNER_TEMP/host-04-attach" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.4.0-alpha.1
+          python3 test/compat-previous.py \
+            --previous-cli "$RUNNER_TEMP/previous/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+            --current-cli "$RUNNER_TEMP/host/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+            --next-cli "$RUNNER_TEMP/host-04-attach/node_modules/@deepseek-ai/dsh/lib/bin.js"
       - name: Verify provider saves and recorded cache usage on both Hosts
         if: matrix.node == '26.x'
         run: |
           python3 -B test/provider-cache-live.py --previous --cli "$RUNNER_TEMP/previous/node_modules/@deepseek-ai/dsh/lib/bin.js"
           python3 -B test/provider-cache-live.py --cli "$RUNNER_TEMP/host/node_modules/@deepseek-ai/dsh/lib/bin.js"
+          python3 -B test/provider-cache-live.py --cli "$RUNNER_TEMP/host-04-attach/node_modules/@deepseek-ai/dsh/lib/bin.js"

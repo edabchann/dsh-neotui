@@ -12,9 +12,11 @@ import { spawnSync } from "node:child_process";
 import { runSideQuestion } from './side-question.mjs';
 import { askSideQuestion } from './side-question-popup.js';
 import { ConnectionPanel, connectionLabel } from './connection-panel.js';
+import { CompatPanel } from './compat-panel.js';
 import { DiffPanel } from './diff.js';
 import { exportSession as saveSession, ExportPanel } from './session-export.js';
 import { AgentPanel } from './agent-panel.js';
+import { openTaskConsole } from './task-console.js';
 import { ToolJournal } from './tool-journal.js';
 import { projectedCacheStats } from './cache-model.js';
 import { CachePanel } from './cache-panel.js';
@@ -24,7 +26,8 @@ import { clipboardImage } from './clipboard.js';
 import { Leader, leaderGroups } from './leader.js';
 import { PrivacyPanel } from './privacy.js';
 import { NotificationCenter } from './notifications.js';
-import { WindowViews, exchange, dividerAt, partition, readLayout, storeLayout } from './state/windows.js';
+import { WindowViews, exchange, dividerAt, partition, readLayout, storeLayout, storeNamedLayout, listNamedLayouts, deleteNamedLayout } from './state/windows.js';
+import { environmentForWorkspace, setEnvironmentMainDirectory } from './workspace-environments.js';
 import { join, basename, dirname } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { Widget, ScrollView, Input, Popup, Menu, StatusBar, wrapIndex } from "./widgets.js";
@@ -36,6 +39,7 @@ export { buildPromptParts } from './state/outbox.js';
 import { OutboxPanel } from './outbox-panel.js';
 import { stageUploads, retryUpload } from './state/uploads.js';
 import { privacySettings } from './config.js';
+import { ConnectionHistory, formatConnectionSummary } from './terminal-capabilities.js';
 import { userPrefix, saveTuiConfig, loadTuiConfig, userName, busyEnter, foldDefaults, keyBindings, tuiConfigFile, reloadTuiConfig, searchHistory, rememberSearchQuery, promptHistory, rememberPrompt, prefixKeys } from "./config.js";
 import { bindingMatchFor, matchKeyBinding, CHAT_BINDING_ORDER, KEYBINDING_ORDER, INPUT_BINDING_ORDER, INPUT_EDIT_BINDING_ORDER } from "./keybindings.js";
 export { userPrefix, saveTuiConfig, loadTuiConfig, userName, busyEnter, foldDefaults, promptHistory, rememberPrompt } from "./config.js";
@@ -523,6 +527,9 @@ function diffText(oldText, newText, width) {
 // path; the tail poll stays as a slow reconciliation net while it is healthy and
 // keeps its original per-tick cadence when it is not (legacy host, dead mux).
 const FOLLOW_SAFETY_POLL_MS = 15000;
+// Render entries contain wrapped terminal lines and click mappings. Keep a
+// bounded LRU so memory does not grow with the full loaded conversation.
+const CHAT_RENDER_CACHE_LIMIT = 1200;
 // session.list costs ~100ms per call: refresh the sidebar fast while the user is
 // actually working in the 会话列表 window, and at the long-standing ~5s otherwise.
 // (0.1.5 forwards no workspace event, so there is no push to lean on.)
@@ -1094,12 +1101,19 @@ export class ChatView extends Widget {
   send(text) {
     const trimmed = text.trim();
     if (trimmed === '/connect') { this.app.overlay = new ConnectionPanel(this.app); this.app.redraw(); return; }
+    if (trimmed === '/compat' || trimmed === '/diagnose') {
+      const panel = new CompatPanel(this.app);
+      this.app.openFullBuffer(panel);
+      void panel.load();
+      return;
+    }
     if (trimmed === '/diff') { this.app.showDiffBuffer(); return; }
     if (trimmed === '/agents' || trimmed === '/monitor') { this.app.showAgentTree(trimmed === '/monitor'); return; }
+    if (trimmed === '/activity') { openTaskConsole(this.app); return; }
     if (trimmed === '/export') { this.app.showExport(); return; }
     if (trimmed === '/tools') { this.app.openFullBuffer(new ToolJournal(this.app)); return; }
     if (trimmed === '/cache') { this.app.showCache(); return; }
-    if (trimmed === '/layout') { void this.app.restoreLayout(); return; }
+    if (/^\/layout(?:\s|$)/.test(trimmed)) { this.app.layoutCommand(trimmed.slice('/layout'.length).trim().split(/\s+/).filter(Boolean)); return; }
     if (trimmed === '/sessions') { this.app.showLibrary(); return; }
     if (trimmed === '/previous') { void this.app.sessionLibrary.switchPrevious(); return; }
     if (trimmed === '/search') { this.app.showAdvancedSearch(); return; }
@@ -1411,6 +1425,9 @@ export class ChatView extends Widget {
       // must not be baked into a cached entry.
       const hit = (node.streaming || (this.running && realIdx === this.nodes.length - 1)) ? undefined : this.cache.get(ckey);
       if (hit) {
+        // Map insertion order is the LRU order. Refresh a hit before copying it.
+        this.cache.delete(ckey);
+        this.cache.set(ckey, hit);
         for (const [rs, re, bg] of hit.cards ?? []) {
           this.cardRanges.push([lines.length + rs, lines.length + re, bg]);
         }
@@ -1791,9 +1808,7 @@ export class ChatView extends Widget {
       });
       // Avoid a sequential scan evicting every single hit once the 401st
       // node is loaded. Keep one layout per loaded node plus a small margin.
-      if (this.cache.size > Math.max(400, nodes.length + 100)) {
-        for (const k of this.cache.keys()) { this.cache.delete(k); if (this.cache.size <= Math.max(300,nodes.length)) break; }
-      }
+      while (this.cache.size > CHAT_RENDER_CACHE_LIMIT) this.cache.delete(this.cache.keys().next().value);
     }
     const q = this.app.searchQuery;
     if (q) {
@@ -1986,6 +2001,49 @@ export class ChatView extends Widget {
     const last = first === a ? b : a;
     const cut = (text, from, to) => { let out = "", col = 0; for (const g of graphemes(text)) { const next = col + graphemeWidth(g); if (next > from && col <= to) out += g; col = next; } return out; };
     return this.lines.slice(first.line, last.line + 1).map((line, index, all) => cut(line.map((seg) => seg.t ?? "").join(""), index === 0 ? first.col : 0, index === all.length - 1 ? last.col : Infinity)).join("\n");
+  }
+
+  /** Explicit, local-only context choices for /btw. The selected transcript
+   * text keeps its existing block/visual semantics; this method merely exposes
+   * named, bounded views of it for the side-question picker. */
+  contextCandidates() {
+    this.flushRebuild();
+    const asText = (value) => {
+      if (value == null) return "";
+      if (typeof value === "string") return value;
+      try { return JSON.stringify(value); } catch { return ""; }
+    };
+    const cap = (value) => asText(value).slice(-6000);
+    const out = [{ id: "none", label: "不附带上下文", hint: "仅发送侧问", text: "" }];
+    const add = (id, label, text, hint = "") => {
+      const value = cap(text);
+      if (!value) return;
+      out.push({ id, label, hint: hint || `${value.length} 字`, text: value });
+    };
+
+    const recent = this.nodes.filter((n) => n.kind === "user" || n.kind === "assistant")
+      .slice(-6).flatMap((n) => n.kind === "user" && n.text != null ? [n.text]
+        : n.blocks?.filter((b) => (b.kind ?? b.type) === "text").map((b) => b.text) ?? [])
+      .join("\n");
+    add("recent", "最近对话", recent.slice(-6000));
+
+    const item = this.blockItems[this.blockSel];
+    const node = item ? this.nodes[item.nodeIdx] : null;
+    const block = item?.blockIdx != null ? node?.blocks?.[item.blockIdx] : null;
+    const nodeText = node?.kind === "user" && node.text != null
+      ? node.text
+      : (node?.blocks ?? []).filter((b) => (b.kind ?? b.type) === "text").map((b) => b.text ?? "").join("\n");
+    add("current", "当前消息", nodeText, node?.kind === "assistant" ? "助手消息" : "用户消息");
+
+    const hasSelection = (this.cursorMode === "visual" || this.cursorMode === "visual-line")
+      || (this.selStart != null && this.selEnd != null && this.selEnd > this.selStart);
+    if (hasSelection) add("selection", "当前选区", this.#selectedTranscriptText(), "显式选区");
+
+    const tool = (block?.kind === "tool" ? block : this.nodes.slice().reverse()
+      .flatMap((n) => n.blocks ?? []).find((b) => b?.kind === "tool" && b.result != null));
+    const toolResult = tool?.result;
+    if (!isLikelyBinary(toolResult)) add("tool", "工具结果", toolResult, tool?.name ? `工具 · ${tool.name}` : "工具输出");
+    return out;
   }
 
   #yankTranscript() {
@@ -2213,17 +2271,22 @@ export class ChatView extends Widget {
     const dsh = this.app.dshVersion && this.app.dshVersion !== 'unknown'
       ? `${this.app.dshSource ?? 'Host'} v${this.app.dshVersion}` : '版本未知';
     const tui = TUI_VERSION === 'unknown' ? '版本未知' : `v${TUI_VERSION}`;
-    const useWordmarks = h >= (logoH > 0 ? logoH + 13 : 32)
-      && this.view.w >= Math.max(47 + strWidth(dsh), 58 + strWidth(tui)) + 3;
+     // Keep the brand wordmarks stable when a development version string grows;
+     // the right-side version row truncates independently instead of forcing a
+     // visual downgrade to the spaced fallback.
+     const useWordmarks = h >= (logoH > 0 ? logoH + 13 : 32) && this.view.w >= 62;
     if (useWordmarks) {
-      // The band must run PAST the right edge: the final I of DSH NEOTUI sits
-      // at x0+57 (plus the ~0.6/row diagonal offset), so phase 1 lands ~x0+72.
-      const bandX = this.app.brandShimmer >= 0
-        ? (x + Math.floor((this.view.w - 58) / 2) - 8 + this.app.brandShimmer * 88)
-        : null;
+       // The band traverses the actual centered wordmark span, including the
+       // trailing I even when the sidebar consumes part of the terminal width.
+       const bandX = this.app.brandShimmer >= 0
+         ? (x + Math.floor((this.view.w - 58) / 2) + 8 + this.app.brandShimmer * 50)
+         : null;
       const glow = lerpColor(T.HEADING, 0xffffff, 0.18);
       const w1Y = brandY;
-      const wordX = (width, label) => x + Math.max(0, Math.min(Math.floor((this.view.w - width) / 2), this.view.w - width - strWidth(label) - 3));
+       // Center the wordmark itself. Version labels live on the following row;
+       // constraining the logo by their width made long dev versions shift the
+       // final I off the shimmer's visible sweep.
+       const wordX = (width) => x + Math.max(0, Math.floor((this.view.w - width) / 2));
       drawHalfBlockWordmark(screen, wordX(47, dsh), w1Y, "DEEPSEEK", glow, bandX, T.BG);
       this.#putVersionRight(screen, w1Y + 1, "dsh", dsh, T.HEADING, true);
       const w2Y = w1Y + 4;
@@ -3265,6 +3328,8 @@ export class App {
     this.lastPollFocus = null;  // pollTick: focus-window transition detection
     this.searchSeq = 0;
     this.connState = "connecting";
+    this.connectionHistory = new ConnectionHistory(this.connState);
+    this.connectionSummary = null;
     this.tokenUsage = null;
     this.sessions = [];
     this.currentSession = null;
@@ -3558,8 +3623,66 @@ export class App {
   saveLayout() {
     this.toast(storeLayout(this) ? '窗口布局已保存 · p o 恢复' : '无法保存布局，请检查隐私设置');
   }
-  async restoreLayout() {
-    const saved=readLayout(this);
+  saveCurrentLayout() { return storeLayout(this); }
+  saveNamedLayout(name) { return storeNamedLayout(this, name); }
+  deleteNamedLayout(name) { return deleteNamedLayout(this, name); }
+  layoutRestoreStatus() {
+    return {
+      drafts: Boolean(this.drafts?.hasUnsavedText?.()),
+      attachments: Boolean(this.chat?.attachments?.length || this.drafts?.hasAttachments?.()),
+      outbox: this.outbox?.jobs?.size ?? 0,
+    };
+  }
+  layoutCommand(command = []) {
+    const [action, ...rest] = command;
+    const name = rest.join(" ").trim();
+    if (action === "list") {
+      const items = listNamedLayouts(this);
+      if (!items.length) { this.toast("当前 Host/路径范围暂无命名布局"); return; }
+      this.overlay = new Picker({
+        x: Math.max(0, Math.floor((this.screen.w - Math.min(76, this.screen.w - 4)) / 2)),
+        y: Math.max(0, Math.floor((this.screen.h - Math.min(20, this.screen.h - 4)) / 2)),
+        w: Math.min(76, this.screen.w - 4), h: Math.min(20, this.screen.h - 4),
+        title: "命名布局 · Enter 恢复 · d 删除",
+        items: items.map(item => ({ label: item.name, hint: new Date(item.savedAt).toLocaleString(), name: item.name })),
+        onCancel: () => this.closeOverlay(),
+        onPick: item => { this.closeOverlay(); if (item?.name) void this.restoreLayout(item.name); },
+      });
+      this.focus(this.overlay); this.redraw(); return;
+    }
+    if (action === "status") {
+      const status = this.layoutRestoreStatus();
+      const named = listNamedLayouts(this).length;
+      this.toast(`布局 ${named} 个 · 草稿${status.drafts ? "待处理" : "干净"} · 附件 ${status.attachments ? "待处理" : "无"} · 发件箱 ${status.outbox}`);
+      return;
+    }
+    if (action === "delete") {
+      if (!name) { this.toast("用法：/layout delete <名称>"); return; }
+      this.toast(deleteNamedLayout(this, name) ? `已删除布局：${name}` : "删除布局失败或名称不存在"); return;
+    }
+    if (action === "save") {
+      if (!name) { this.toast("用法：/layout save <名称>"); return; }
+      this.toast(storeNamedLayout(this, name) ? `已保存布局：${name}` : "保存布局失败或名称无效"); return;
+    }
+    if (action === "session") {
+      if (!name) { this.toast("用法：/layout session <名称>"); return; }
+      const status = this.layoutRestoreStatus();
+      if (status.attachments || status.outbox) { this.toast("仍有附件或发件箱任务，先处理后再切换会话"); return; }
+      const saved = readLayout(this, name);
+      if (!saved?.current || !this.sessions.some(session => session.sessionId === saved.current)) { this.toast("布局的当前会话不存在"); return; }
+      void this.openSession(saved.current); return;
+    }
+    if (action === "open") {
+      if (!name) { this.toast("用法：/layout open <名称>"); return; }
+      void this.restoreLayout(name); return;
+    }
+    if (command.length) { this.toast("用法：/layout [save|open|list|delete|session|status] [名称]"); return; }
+    void this.restoreLayout();
+  }
+  async restoreLayout(name = undefined) {
+    const status = this.layoutRestoreStatus();
+    if (status.attachments || status.outbox) { this.toast("附件或发件箱任务尚未处理，已取消布局恢复"); return false; }
+    const saved=readLayout(this, name);
     if (!saved) { this.toast('没有可恢复的本地布局'); return false; }
     this.zoomWindow=false; this.winTree=saved.tree;
     this.sidebarWanted=saved.sidebar!==false;
@@ -3568,7 +3691,20 @@ export class App {
     this.layout();
     await this.openSession(saved.current);
     if (this.currentSession===saved.current) this.setTab(this.lastMainLeaf?.mainTab ?? 'chat');
+    // `openSession()` intentionally follows the live tail. Restore an explicitly
+    // parked position only after the opening history page has established the
+    // current line geometry; follow=true continues to mean “stay at the tail”.
+    for (const leaf of this.#mainLeaves()) {
+      if (leaf === this.lastMainLeaf || leaf.follow !== false) continue;
+      leaf.scroll = Math.max(0, Number(leaf.scroll) || 0);
+      if (leaf.sessionId === this.currentSession) {
+        this.chat.view.follow = false;
+        this.chat.view.anchorLock = null;
+        this.chat.view.scrollY = Math.min(this.chat.view.maxScroll(), leaf.scroll);
+      }
+    }
     for (const leaf of this.#mainLeaves()) this.windowViews.refresh(leaf,Date.now());
+    if (status.drafts) this.toast("布局已恢复 · 未保存草稿仍保留在原会话窗口");
     return true;
   }
 
@@ -3912,9 +4048,14 @@ export class App {
     this.api.onHostFrame = (frame) => this.#onHostFrame(frame);
     this.api.onStateChange = (s, info) => {
       const prev = this.connState;
+      const summary = this.connectionHistory.update(s, info);
       this.connState = s; this.connectionInfo = info; this.redraw();
+      this.connectionSummary = summary ?? this.connectionHistory.last;
       if (s === 'connected' && !['connected','connecting'].includes(prev)) {
-        this.toast('已恢复连接'); void this.refreshSessions();
+        const message = formatConnectionSummary(summary) || '已恢复连接';
+        this.toast(message);
+        this.term?.notify?.('DSH TUI', message);
+        void this.refreshSessions();
       }
     };
     let host;
@@ -3990,6 +4131,7 @@ export class App {
       ]);
       if (seq !== this.refreshSessionsSeq) return;
       this.sessions = [...list.items].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+      if (this.currentSession) this.term?.setTitle?.(this.titleOf());
       this.notifications.onSessions(this.sessions);
       this.workspaceItems = (this.workspaceSnapshot ?? workspaces).items ?? [];
       this.archivedSessionIds = (this.workspaceSnapshot ?? workspaces).archivedSessionIds ?? [];
@@ -4031,7 +4173,10 @@ export class App {
           this.chat.onFrame(frame);
         }
         // refresh list on title updates
-        if (frame.type === "session/title") this.refreshSessions();
+        if (frame.type === "session/title") {
+          if (frame.sessionId === this.currentSession && typeof frame.title === "string") this.term?.setTitle?.(frame.title);
+          this.refreshSessions();
+        }
         break;
       case "session/jobs":
         // buffer every session's snapshot even before it is opened (the
@@ -4046,6 +4191,7 @@ export class App {
           const cached = { ...(this.projectionsBySession.get(frame.sessionId) ?? {}) };
           cached[frame.key] = frame.value;
           this.projectionsBySession.set(frame.sessionId, cached);
+          if (frame.sessionId === this.currentSession && frame.key === "title" && typeof frame.value === "string") this.term?.setTitle?.(frame.value);
         }
         if (frame.sessionId && frame.sessionId !== this.currentSession) break;
         this.projections[frame.key] = frame.value;
@@ -4255,7 +4401,20 @@ export class App {
       .catch((e) => this.toast(`重命名失败: ${e.message}`));
   }
 
+  contextCandidates() { return this.chat?.contextCandidates?.() ?? []; }
   sideQuestion(question) { return askSideQuestion(this, question); }
+
+  /** Insert untrusted side-question output into the local draft only. This
+   * never submits, calls the Host, or replaces an existing draft. */
+  insertDraft(text) {
+    const input = this.chat?.input;
+    const value = String(text ?? "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").slice(0, 131072);
+    if (!input || !value) { this.toast("侧问没有可插入内容"); return false; }
+    input.insert(value);
+    this.focus(input);
+    this.redraw();
+    return true;
+  }
 
   showDiffBuffer() {
     const localRoot = this.localHost ? this.sessions.find(s => s.sessionId === this.currentSession)?.cwd : null;
@@ -4622,6 +4781,7 @@ export class App {
       this.findResults = null;
     }
     this.currentSession = sessionId;
+    this.term?.setTitle?.(this.titleOf());
     if (prevId !== sessionId) {
       // Input may arrive while the first session is still being created. Keep
       // those edits, but never copy the previous session's draft on a switch.
@@ -4757,11 +4917,23 @@ export class App {
   /** Ctrl+W: small workspace picker — choose the current session's workspace
    *  (move), rename it, or add a new one from a path. */
   showWorkspacePicker() {
-    const items = (this.workspaceItems ?? []).map((w) => ({
-      label: truncate(w.title ?? w.path ?? w.workspaceId, 40),
-      hint: w.path ?? "",
-      workspace: w,
-    }));
+    const items = [];
+    for (const workspace of (this.workspaceItems ?? [])) {
+      items.push({
+        label: truncate(workspace.title ?? workspace.path ?? workspace.workspaceId, 40),
+        hint: workspace.path ?? "",
+        workspace,
+      });
+      const environment = environmentForWorkspace(this.workspaceSnapshot, workspace.workspaceId);
+      if (environment?.resources?.length > 1) {
+        items.push({
+          label: "  📁 管理目录资源…",
+          hint: `${environment.resources.length} 个目录 · 只影响未来新会话`,
+          workspace,
+          directories: true,
+        });
+      }
+    }
     items.push({ label: "✎ 重命名当前工作区…", hint: "选中后重命名所选工作区", rename: true });
     items.push({ label: "+ 新建工作区…", hint: "输入路径", create: true });
     const w = Math.max(1, Math.min(72, this.screen.w - 4)), ph = Math.max(1, Math.min(14, this.screen.h - 4));
@@ -4770,10 +4942,12 @@ export class App {
       w, h: ph, title: "工作区 · Enter 选择/执行 · Esc 关闭",
       items,
       onPick: (it) => {
+        const picker = this.overlay;
         this.closeOverlay();
         if (it.create) { this.addWorkspace(); return; }
-        if (it.rename) { const ws = this.#workspacePicker?.items?.[this.#workspacePicker.sel]?.workspace; this.#beginWorkspaceRename(ws); return; }
-        if (it.workspace) { void this.#moveCurrentToWorkspace(it.workspace); }
+        if (it.rename) { const ws = picker?.items?.[picker.sel]?.workspace; this.#beginWorkspaceRename(ws); return; }
+        if (it.directories) { this.#showWorkspaceDirectories(it.workspace); return; }
+        if (it.workspace) void this.#moveCurrentToWorkspace(it.workspace);
       },
       onCancel: () => this.closeOverlay(),
     });
@@ -4781,6 +4955,40 @@ export class App {
     this.#workspacePicker = this.overlay;
     this.focus(this.overlay);
     this.redraw();
+  }
+  #showWorkspaceDirectories(workspace) {
+    const environment = environmentForWorkspace(this.workspaceSnapshot, workspace?.workspaceId);
+    const resources = environment?.resources?.filter(resource => resource?.kind === "dir" && typeof resource.path === "string") ?? [];
+    if (!resources.length) { this.toast("当前 Host 未提供此工作区的目录环境"); return; }
+    const currentPath = workspace.path;
+    const items = resources.map((resource, index) => ({
+      label: `${index === 0 ? "★ 主目录" : "目录"} · ${resource.path}`,
+      hint: resource.path === currentPath ? "当前" : "设为新会话主目录",
+      path: resource.path,
+    }));
+    const width = Math.max(1, Math.min(88, this.screen.w - 4));
+    const height = Math.max(1, Math.min(18, this.screen.h - 4));
+    const picker = new Picker({
+      x: Math.floor((this.screen.w - width) / 2), y: Math.floor((this.screen.h - height) / 2),
+      w: width, h: height,
+      title: `工作区目录 · ${truncate(workspace.title ?? workspace.path ?? workspace.workspaceId, 36)}`,
+      items,
+      onPick: item => {
+        this.overlay = null; this.focus(this.chat); this.redraw();
+        if (item?.path && item.path !== currentPath) void this.#setWorkspaceMainDirectory(workspace, environment, item.path);
+      },
+      onCancel: () => { this.overlay = null; this.focus(this.chat); this.redraw(); },
+    });
+    this.overlay = picker; this.focus(picker); this.redraw();
+  }
+  async #setWorkspaceMainDirectory(workspace, environment, path) {
+    try {
+      await setEnvironmentMainDirectory(this.api, environment, path);
+      // workspace/follow is authoritative; refresh is a fallback for stripped
+      // Hosts whose snapshot was supplied without a live subscription.
+      await this.refreshSessions();
+      this.toast(`新会话主目录已切换: ${path}`);
+    } catch (error) { this.toast(`切换工作区主目录失败: ${error?.message ?? error}`); }
   }
   /** Move the current session into a workspace (append at its end). */
   async #moveCurrentToWorkspace(ws) {

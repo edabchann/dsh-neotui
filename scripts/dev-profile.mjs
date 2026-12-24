@@ -10,7 +10,8 @@ const cliArg = process.env.DSH_TUI_TEST_CLI || (process.env.DSH_INSTALL_DIR && j
 if (!cliArg) throw Error('请先设置 DSH_TUI_TEST_CLI="$(command -v dsh)"');
 const cli = realpathSync(cliArg);
 const meta = JSON.parse(readFileSync(join(dirname(cli),'../package.json'),'utf8'));
-if (meta.name !== '@deepseek-ai/dsh' || meta.version !== '0.3.0-rc.2') throw Error('开发启动器需要 DSH 0.3.0-rc.2 的 CLI 路径');
+const supportedDsh = /^(?:0\.3\.|0\.4\.)/.test(meta.version ?? '');
+if (meta.name !== '@deepseek-ai/dsh' || !supportedDsh) throw Error('开发启动器需要 DSH 0.3.x 或 0.4.x 的 CLI 路径');
 const root = dirname(import.meta.dirname);
 const home = mkdtempSync(join(tmpdir(),'neotui-dev-'));
 const profile = join(home,'profiles/dsh-neotui');

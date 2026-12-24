@@ -1,12 +1,13 @@
 import { Widget, Input } from './widgets.js';
 import { T } from './theme.js';
 import { truncate } from './text.js';
+import { formatConnectionSummary, latencyLabel } from './terminal-capabilities.js';
 
 export function connectionLabel(app) {
   const { attempt, retryAt } = app.connectionInfo ?? {};
   const ms = app.api.latencyMs;
   switch (app.connState) {
-    case 'connected': return `● 已连接${Number.isFinite(ms) ? ` ${ms}ms` : ''}`;
+    case 'connected': return `● 已连接${Number.isFinite(ms) ? ` ${ms}ms · ${latencyLabel(ms)}` : ''}`;
     case 'auth-failed': return '⚠ 认证失效 /connect';
     case 'connecting': return '◌ 正在连接';
     case 'reconnecting': return `◐ 重连 ${attempt ?? 1}${retryAt ? ` · ${Math.max(0,Math.ceil((retryAt-Date.now())/1000))}s` : ''}`;
@@ -40,7 +41,7 @@ export class ConnectionPanel extends Widget {
     if (h >= 5) row(1,`${address}  ${connectionLabel(app)}`, T.ACCENT);
     if (h >= 7) row(2,`工作区：${app.localHost ? '允许本机访问' : '远端 Host（本地 Git 已禁用）'}`);
     if (h >= 6) row(h === 6 ? 2 : 3,'重连会取消当前请求，未确认送达的消息请在 /outbox 中核对。',T.WARN);
-    if (h >= 8) row(4,'新令牌仅在本次运行生效，不写入历史。',T.DIM);
+    if (h >= 8) row(4,app.connectionSummary ? formatConnectionSummary(app.connectionSummary) : '新令牌仅在本次运行生效，不写入历史。',app.connectionSummary ? T.OK : T.DIM);
     this.input.render(s);
     row(h-2,'Enter 重新连接 · Esc 返回',T.DIM);
   }

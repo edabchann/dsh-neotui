@@ -89,10 +89,39 @@ test("Git does not invoke external diff, textconv, filters, fsmonitor or rewrite
 test("no initial commit and empty repository are supported", async t => {
   const { dir, git, write } = fixture(t);
   assert.deepEqual((await gitChanges(dir)).files, []);
+  const initial = await gitChanges(dir);
+  assert.equal(initial.branch, git("branch", "--show-current").toString().trim());
+  assert.equal(initial.ahead, null);
+  assert.equal(initial.behind, null);
   write("new", "line\n"); git("add", "new");
   const { files } = await gitChanges(dir);
   assert.equal(files[0].content, "line\n");
   assert.equal(files[0].status, "A");
+});
+
+test("Git summary reports branch and read-only ahead/behind counts", async t => {
+  const { dir, git, write } = fixture(t);
+  write("base", "base\n");
+  git("add", "base"); git("commit", "-qm", "base");
+  git("branch", "-M", "main");
+  git("switch", "-qc", "remote-work");
+  write("remote", "remote\n");
+  git("add", "remote"); git("commit", "-qm", "remote");
+  const remote = git("rev-parse", "HEAD").toString().trim();
+  git("switch", "-q", "main");
+  write("local", "local\n");
+  git("add", "local"); git("commit", "-qm", "local");
+  write("worktree", "working\n");
+  git("update-ref", "refs/remotes/origin/main", remote);
+  git("config", "branch.main.remote", "origin");
+  git("config", "branch.main.merge", "refs/heads/main");
+  git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+
+  const data = await gitChanges(dir);
+  assert.equal(data.branch, "main");
+  assert.equal(data.ahead, 1);
+  assert.equal(data.behind, 1);
+  assert.deepEqual(data.files.map(file => file.path).sort(), ["worktree"]);
 });
 
 test("unified hunk parser distinguishes actual +++ and --- content; split aligns unequal replacements", () => {
@@ -205,4 +234,14 @@ test("full-screen keys, source switch, split, mouse scroll, resize, ESC and q", 
   }
   key("escape"); assert.ok(app.closed);
   app.closed = false; text("q"); assert.ok(app.closed);
+});
+
+test("Git diff header includes safe branch and tracking summary", async t => {
+  const { dir, git, write } = fixture(t);
+  write("new.js", "let n = 1;\n");
+  const panel = new DiffPanel(appFor(dir), { localRoot: dir });
+  await panel.load();
+  const frame = screenText(panel);
+  assert.match(frame, new RegExp(`${git("branch", "--show-current").toString().trim()} 无上游`));
+  assert.match(frame, /1 文件/);
 });
