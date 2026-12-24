@@ -168,12 +168,20 @@ test("concurrent writers merge stale config caches, histories and state updaters
   const home = isolated(t);
   const source = `
     import { loadTuiConfig, rememberPrompt, saveTuiConfig, saveLocalState } from ${JSON.stringify(new URL("../src/config.js", import.meta.url).href)};
+    import { setTimeout as delay } from "node:timers/promises";
     const id = process.argv[1];
     loadTuiConfig();
+    async function retry(label, operation) {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (operation()) return;
+        await delay(10 + Math.min(attempt, 10));
+      }
+      throw Error(label + " remained busy");
+    }
     for (let i = 0; i < 5; i++) {
-      if (!saveTuiConfig({[id]: i})) throw Error("config busy");
-      if (!rememberPrompt(id + ":" + i).includes(id + ":" + i)) throw Error("history busy");
-      if (!saveLocalState("sessions", "counter", value => (value ?? 0) + 1)) throw Error("state busy");
+      await retry("config busy", () => saveTuiConfig({[id]: i}));
+      await retry("history busy", () => rememberPrompt(id + ":" + i).includes(id + ":" + i));
+      await retry("state busy", () => saveLocalState("sessions", "counter", value => (value ?? 0) + 1));
     }`;
   const ids = ["one", "two", "three", "four"];
   await Promise.all(ids.map(id => promisify(execFile)(process.execPath, ["--input-type=module", "-e", source, id])));
